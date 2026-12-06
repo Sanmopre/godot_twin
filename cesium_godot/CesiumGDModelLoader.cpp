@@ -1017,45 +1017,87 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 namespace {
 
 /// Main-thread helper: textures and materials of one tile, shared through the cache.
-/// Light sprites: a quad per lamp facing the camera, at least min_pixels wide (a lamp of a few cm is otherwise
-/// smaller than a pixel beyond a few hundred metres), a glow falling off from the centre. Drawn additively,
-/// moved toward the camera by its radius so the lamp's own fixture or the pavement do not hide it.
+/// Light sprites: a light point per lamp, a quad facing the camera with a glow falling off from the centre, drawn
+/// additively. Its size and brightness follow the light the lamp sends to the camera (inverse square of the distance,
+/// as seen through the view: zooming in brings lamps closer), so near lamps are larger and brighter and far ones
+/// smaller and dimmer, and overlapping far lamps add up to no more than their light. Occlusion is tested against the
+/// depth buffer at the lamp's centre and just above it, not per pixel: the lamp's own fixture or the pavement in
+/// front of it at a grazing view would otherwise cut the point.
 const char* const LIGHT_SPRITE_SHADER = R"(shader_type spatial;
-render_mode unshaded, blend_add, depth_draw_never, cull_disabled, shadows_disabled;
+render_mode unshaded, blend_add, depth_draw_never, depth_test_disabled, cull_disabled, shadows_disabled;
 
 uniform vec3 color : source_color = vec3(1.0);
+// Brightness at reference_distance
 uniform float energy = 4.0;
-// Sprite diameter at least this many pixels
-uniform float min_pixels = 4.0;
-// A sprite grown beyond its lamp is dimmed by (lamp / sprite)^distance_dimming: 0 = as bright at any distance,
-// 2 = the same light spread over the larger sprite. In between: distant lights stay visible but do not merge into
-// glowing bands.
-uniform float distance_dimming = 0.5;
-// Sprite radius at least the lamp's radius times this
-uniform float lamp_scale = 3.0;
+// A lamp is drawn as a light point: at reference_distance it is reference_pixels wide at `energy`. The light it
+// sends to the screen falls as distance^-falloff (2 = inverse square; lower keeps far lights visible longer); the
+// point's size follows that light as light^size_exponent, between min_pixels and max_pixels, and its brightness
+// is what is left (light / area). So nearer lamps grow and brighten, farther ones shrink and dim, and a row of far
+// lamps whose points overlap adds up to no more light than the lamps send.
+uniform float reference_distance = 600.0;
+uniform float reference_pixels = 5.0;
+uniform float falloff = 2.0;
+uniform float size_exponent = 0.25;
+uniform float min_pixels = 2.0;
+uniform float max_pixels = 24.0;
+// Brightness at most energy times this (very close lamps)
+uniform float max_brightness = 6.0;
+// The point is never smaller than the lamp's radius times this
+uniform float lamp_scale = 1.5;
 // Fades out between these distances (m)
-uniform float fade_start = 6000.0;
-uniform float fade_end = 15000.0;
+uniform float fade_start = 20000.0;
+uniform float fade_end = 40000.0;
+// Vertical field of view (degrees) the distances are meant for: a narrower view (zoomed in) brings lamps closer
+uniform float reference_fov = 75.0;
 
-varying float v_fade;
+uniform sampler2D depth_texture : hint_depth_texture, filter_nearest;
+
+varying vec3 v_center;
+varying float v_brightness;
+varying float v_probe;
 
 void vertex() {
 	vec4 c = MODELVIEW_MATRIX * vec4(VERTEX, 1.0);
 	float depth = max(-c.z, 0.01);
-	// abs: the projection flips Y on some rendering backends
-	float pixel = 2.0 * depth / (abs(PROJECTION_MATRIX[1][1]) * VIEWPORT_SIZE.y);
-	float lamp = UV2.x * lamp_scale;
-	float r = max(lamp, 0.5 * min_pixels * pixel);
-	c.xyz += normalize(-c.xyz) * min(r, 0.5 * depth);
-	c.xy += (UV * 2.0 - 1.0) * r;
+	float p11 = abs(PROJECTION_MATRIX[1][1]);
+	// metres per pixel at the lamp
+	float mpp = 2.0 * depth / (p11 * VIEWPORT_SIZE.y);
+	float zoom = p11 * tan(radians(reference_fov) * 0.5);
+	float light = pow(reference_distance * zoom / depth, falloff);
+	float lamp_px = 2.0 * UV2.x * lamp_scale / mpp;
+	float size = max(clamp(reference_pixels * pow(light, size_exponent), min_pixels, max_pixels), lamp_px);
+	v_brightness = min(light * (reference_pixels * reference_pixels) / (size * size), max_brightness)
+			* (1.0 - smoothstep(fade_start, fade_end, depth / zoom));
+	v_center = c.xyz;
+	v_probe = max(UV2.x * 2.0, 1.5 * mpp);
+	c.xy += (UV * 2.0 - 1.0) * (0.5 * size * mpp);
 	POSITION = PROJECTION_MATRIX * c;
-	v_fade = pow(lamp / r, distance_dimming) * (1.0 - smoothstep(fade_start, fade_end, depth));
+}
+
+// Is the scene at view-space point p farther than p (minus a tolerance)?
+float clear_at(vec3 p, float tolerance, mat4 proj, mat4 inv_proj) {
+	vec4 clip = proj * vec4(p, 1.0);
+	vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
+	if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
+		return 1.0;
+	}
+	float raw = textureLod(depth_texture, uv, 0.0).r;
+	vec4 v = inv_proj * vec4(uv * 2.0 - 1.0, raw, 1.0);
+	float scene = -v.z / v.w;
+	return step(-p.z - tolerance, scene);
 }
 
 void fragment() {
+	// Occlusion: the depth test would let the ground or the lamp's own fixture cut the point; instead the lamp is
+	// hidden only if the scene is in front of it at its centre and just above it (on the ground at a grazing view,
+	// the pixel of the lamp itself can be the pavement in front of it).
+	float tol = v_probe;
+	float vis = clear_at(v_center, tol, PROJECTION_MATRIX, INV_PROJECTION_MATRIX);
+	vis = max(vis, clear_at(v_center + vec3(0.0, v_probe, 0.0), tol, PROJECTION_MATRIX, INV_PROJECTION_MATRIX));
+	vis = max(vis, clear_at(v_center + vec3(0.0, 2.0 * v_probe, 0.0), tol, PROJECTION_MATRIX, INV_PROJECTION_MATRIX));
 	vec2 p = UV * 2.0 - 1.0;
 	float glow = max(exp(-5.0 * dot(p, p)) - exp(-5.0), 0.0) / (1.0 - exp(-5.0));
-	ALBEDO = color * energy * glow * v_fade;
+	ALBEDO = color * energy * glow * v_brightness * vis;
 }
 )";
 
