@@ -362,3 +362,12 @@ env.Append(
 # Note: os.name == 'posix' on both Linux and macOS, so we must check PLATFORM_MACOS first
 if (os.name == cesium_build_utils.OS_LINUX and sys.platform != cesium_build_utils.PLATFORM_MACOS):
     cesium_build_utils.link_abseil_libs(env)
+
+# GNU ld resolves static libraries in one pass, in command-line order: a library listed before the
+# ones that use it (CesiumUtility before CesiumGltfContent, ...) leaves symbols undefined, and a shared
+# library links anyway and only fails when Godot loads it. Group all libraries so ld rescans them,
+# and refuse undefined symbols at link time.
+if (os.name == cesium_build_utils.OS_LINUX and sys.platform != cesium_build_utils.PLATFORM_MACOS):
+    env["_LIBFLAGS"] = "-Wl,--start-group " + env["_LIBFLAGS"] + " -Wl,--end-group"
+    env.Append(LINKFLAGS=["-Wl,--no-undefined"])
+
