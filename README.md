@@ -146,9 +146,14 @@ The addon includes a physically based atmosphere in `addons/cesium_godot/atmosph
 | `tilesets` | empty | Tilesets to update; empty = every `Cesium3DTileset` under the georeference |
 | `latitude`, `longitude`, `height` | 43.263, -2.935, 1500 | Start position (degrees, metres above the WGS84 ellipsoid) |
 | `heading`, `pitch` | 0, -35 | Degrees clockwise from north; degrees, negative looks down |
-| `fly_controls` | on | Right mouse + mouse = look, WASD = move, Q/E = down/up, Shift = faster, wheel = speed |
+| `fly_controls` | on | Right mouse + mouse = look, WASD = move, Q/E = down/up, Shift = faster, wheel = zoom, middle click = reset zoom, Ctrl + wheel = speed |
 | `time_keys` | on | With a `CelestialClock`: PgUp/PgDn = ±1 hour, Home = time-lapse on/off |
 | `fallback_sun_light` | | Without `CelestialLights`: this light is kept at a fixed south-west, 50° sun |
+| `wheel_zoom` | on | The wheel narrows the field of view (off = the wheel changes the speed) |
+| `base_fov`, `max_zoom`, `zoom_step` | camera `fov`, 50, 1.2 | Field of view at zoom 1; largest magnification; magnification per wheel notch |
+| `zoom_smoothing` | 12 | How fast the view reaches the wheel's zoom (1/s); 0 = at once |
+| `zoom_scales_look` | on | Mouse look turns slower when zoomed in |
+| `zoom_shadows` | on | The sun's shadow range is multiplied by the zoom while the camera is current (capped at `far`) |
 
 From code:
 
@@ -157,7 +162,10 @@ camera.set_lla(43.263, -2.935, 1500.0)  # jump somewhere
 camera.set_view(90.0, -10.0)            # heading, pitch
 camera.move_local(Vector3(0, 0, 100))   # metres: x right, y up, z forward
 var enu := camera.get_enu_basis()       # [east, north, up] in engine space
+camera.set_zoom(8.0)                    # magnification (smoothed; set_zoom(8.0, true) = at once)
 ```
+
+**Zoom and detail.** Tiles are chosen by their error in pixels, computed from each camera's own projection, so a zoomed-in view loads the detail the same region would get from close by (and fewer tiles outside the narrow view). Other distance-based effects follow the zoom too: the shadow range (`zoom_shadows`), the size, brightness and fade-out of the airport light sprites (`reference_fov` in their shader, 75°), Godot's mesh LOD (built in), and the ocean's wave detail (by pixel size).
 
 Turn `fly_controls` off to drive it entirely from your own code. Its `moved` signal fires when the position changes. Near/far default to 1 m / 3000 km.
 

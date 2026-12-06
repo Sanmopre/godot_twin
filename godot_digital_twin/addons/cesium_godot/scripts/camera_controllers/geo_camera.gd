@@ -13,11 +13,16 @@ extends Camera3D
 ##
 ## Built-in free-fly controls (can be turned off with `fly_controls`):
 ##   hold the right mouse button and move the mouse to look around;
-##   WASD moves, Q/E goes down/up, Shift is faster, the mouse wheel changes speed.
+##   WASD moves, Q/E goes down/up, Shift is faster;
+##   the mouse wheel zooms (narrows the field of view), middle click resets the zoom,
+##   Ctrl + wheel changes the speed.
+## Zoom: tiles are selected from the camera's projection, so a zoomed-in region loads the
+## detail it would have seen from close by. Mouse look slows down with the zoom, and the
+## sun's shadow range (`zoom_shadows`) grows with it so distant zoomed-in areas keep shadows.
 ## Time keys (with a CelestialClock in the scene, `time_keys`):
 ##   PgUp / PgDn = +-1 hour, Home = toggle time-lapse (x1800).
 ##
-## Driving it from code: set_lla(), set_view(), move_local(), or set the exported
+## Driving it from code: set_lla(), set_view(), move_local(), set_zoom(), or set the exported
 ## latitude / longitude / height / heading / pitch and call apply_now().
 
 signal moved
@@ -44,6 +49,23 @@ signal moved
 @export var mouse_sensitivity := 0.2
 @export var speed_factor := 1.0
 
+@export_group("Zoom")
+## The mouse wheel zooms (Ctrl + wheel then changes the speed). Off = the wheel changes the speed.
+@export var wheel_zoom := true
+## Vertical field of view (degrees) at zoom 1. Negative = the camera's `fov` when it enters the tree.
+@export var base_fov := -1.0
+## Largest magnification (zoom 50 on a 75 degree view = 1.8 degrees).
+@export_range(1.0, 500.0) var max_zoom := 50.0
+## Magnification per wheel notch.
+@export_range(1.01, 3.0) var zoom_step := 1.2
+## How fast the view reaches the wheel's zoom (1/s); 0 = at once.
+@export var zoom_smoothing := 12.0
+## Mouse look turns slower when zoomed in (same screen motion per mouse motion).
+@export var zoom_scales_look := true
+## The sun's directional_shadow_max_distance is multiplied by the zoom while this camera
+## is current (capped at `far`), so a far-away zoomed-in area keeps its shadows.
+@export var zoom_shadows := true
+
 @export_group("Clip planes")
 ## Set near/far from the altitude: far reaches the horizon plus terrain up to
 ## `max_terrain_height` beyond it; near grows with altitude. Off = use near/far as set.
@@ -56,6 +78,15 @@ signal moved
 ## moves, so a static light would drift).
 @export var fallback_sun_light: DirectionalLight3D
 
+signal zoom_changed(zoom: float)
+
+## Current magnification (1 = base_fov). Read only: use set_zoom().
+var zoom := 1.0
+var _zoom_target := 1.0
+var _shadow_light: DirectionalLight3D
+var _shadow_base := -1.0
+var _shadow_set := -1.0
+
 const WGS84_A := 6378137.0
 const WGS84_E2 := 0.00669437999014
 
@@ -67,6 +98,9 @@ func _init() -> void:
 
 
 func _ready() -> void:
+	if base_fov <= 0.0:
+		base_fov = fov
+	_apply_zoom()
 	add_to_group(GeoViews.GROUP)
 	GeoViews.ensure(get_tree())
 	if tilesets.is_empty() and georeference != null:
@@ -114,6 +148,19 @@ func move_local(step: Vector3) -> void:
 			height + step.y)
 
 
+## Sets the magnification (1 = base_fov, up to max_zoom). `instant` = no smoothing.
+func set_zoom(value: float, instant := false) -> void:
+	_zoom_target = clampf(value, 1.0, maxf(max_zoom, 1.0))
+	if instant:
+		zoom = _zoom_target
+		_apply_zoom()
+
+
+## Back to zoom 1.
+func reset_zoom(instant := false) -> void:
+	set_zoom(1.0, instant)
+
+
 ## East, North, Up at the camera, in engine space.
 func get_enu_basis() -> Array[Vector3]:
 	var lat := deg_to_rad(latitude)
@@ -127,13 +174,24 @@ func get_enu_basis() -> Array[Vector3]:
 func _unhandled_input(event: InputEvent) -> void:
 	if fly_controls:
 		if event is InputEventMouseMotion and Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):
-			heading = fposmod(heading + event.relative.x * mouse_sensitivity, 360.0)
-			pitch = clampf(pitch - event.relative.y * mouse_sensitivity, -89.0, 89.0)
+			var look := mouse_sensitivity / (zoom if zoom_scales_look else 1.0)
+			heading = fposmod(heading + event.relative.x * look, 360.0)
+			pitch = clampf(pitch - event.relative.y * look, -89.0, 89.0)
 		elif event is InputEventMouseButton and event.pressed:
+			var wheel := 0
 			if event.button_index == MOUSE_BUTTON_WHEEL_UP:
-				speed_factor = minf(speed_factor * 1.25, 100.0)
+				wheel = 1
 			elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
-				speed_factor = maxf(speed_factor / 1.25, 0.01)
+				wheel = -1
+			elif event.button_index == MOUSE_BUTTON_MIDDLE and wheel_zoom:
+				reset_zoom()
+			if wheel != 0:
+				# Touchpads send fractional notches in `factor`; mouse wheels send 1 (or 0)
+				var notches: float = event.factor if event.factor > 0.0 else 1.0
+				if wheel_zoom and not event.ctrl_pressed:
+					set_zoom(_zoom_target * pow(zoom_step, wheel * notches))
+				else:
+					speed_factor = clampf(speed_factor * pow(1.25, wheel * notches), 0.01, 100.0)
 	if time_keys and event is InputEventKey and event.pressed and not event.echo:
 		var clock := get_tree().get_first_node_in_group(&"celestial_clock") as CelestialClock
 		if clock != null:
@@ -158,6 +216,14 @@ func _process(delta: float) -> void:
 			if Input.is_key_pressed(KEY_SHIFT):
 				speed *= 5.0
 			move_local(move.normalized() * speed * delta)
+	if zoom != _zoom_target:
+		if zoom_smoothing <= 0.0 or absf(log(_zoom_target / zoom)) < 0.001:
+			zoom = _zoom_target
+		else:
+			# Smoothed in log space: every notch takes the same time at any magnification
+			zoom = exp(lerpf(log(zoom), log(_zoom_target), 1.0 - exp(-zoom_smoothing * delta)))
+		_apply_zoom()
+	_update_zoom_shadows()
 	# The engine frame turns with the origin: re-derive the orientation every frame
 	# (GeoViews then updates the tilesets with every camera, later in the frame)
 	_apply_orientation()
@@ -171,6 +237,51 @@ func _apply_position() -> void:
 	georeference.set_origin_lla(latitude, longitude, height)
 	if auto_clip_planes:
 		_update_clip_planes()
+
+
+func _exit_tree() -> void:
+	_restore_shadow_distance()
+
+
+func _apply_zoom() -> void:
+	var base := clampf(base_fov, 0.01, 179.0)
+	fov = rad_to_deg(2.0 * atan(tan(deg_to_rad(base) * 0.5) / zoom))
+	zoom_changed.emit(zoom)
+
+
+func _sun_light() -> DirectionalLight3D:
+	var lights := get_tree().get_first_node_in_group(&"celestial_lights")
+	if lights != null and lights.get(&"sun_light") is DirectionalLight3D:
+		return lights.sun_light
+	return fallback_sun_light
+
+
+## Shadow range follows the zoom. The value found on the light is the base; when something else
+## changes it (a settings panel...), the new value becomes the base.
+func _update_zoom_shadows() -> void:
+	var light := _sun_light()
+	if light != _shadow_light:
+		_restore_shadow_distance()
+		_shadow_light = light
+	if light == null or not is_instance_valid(light):
+		return
+	var cur := light.directional_shadow_max_distance
+	if _shadow_base < 0.0 or not is_equal_approx(cur, _shadow_set):
+		_shadow_base = cur
+	var want := _shadow_base
+	if zoom_shadows and current and zoom > 1.0:
+		want = minf(_shadow_base * zoom, maxf(far, _shadow_base))
+	if not is_equal_approx(want, cur):
+		light.directional_shadow_max_distance = want
+	_shadow_set = want
+
+
+func _restore_shadow_distance() -> void:
+	if _shadow_light != null and is_instance_valid(_shadow_light) and _shadow_base >= 0.0 			and is_equal_approx(_shadow_light.directional_shadow_max_distance, _shadow_set):
+		_shadow_light.directional_shadow_max_distance = _shadow_base
+	_shadow_light = null
+	_shadow_base = -1.0
+	_shadow_set = -1.0
 
 
 func _update_clip_planes() -> void:
