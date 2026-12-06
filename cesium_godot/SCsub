@@ -369,5 +369,8 @@ if (os.name == cesium_build_utils.OS_LINUX and sys.platform != cesium_build_util
 # and refuse undefined symbols at link time.
 if (os.name == cesium_build_utils.OS_LINUX and sys.platform != cesium_build_utils.PLATFORM_MACOS):
     env["_LIBFLAGS"] = "-Wl,--start-group " + env["_LIBFLAGS"] + " -Wl,--end-group"
-    env.Append(LINKFLAGS=["-Wl,--no-undefined"])
+    # Keep the static libraries' symbols (libstdc++ with use_static_cpp, spdlog, fmt, tinyxml2, ...) out of the
+    # dynamic symbol table: other extensions in the process (godot_sen and the Sen libraries) use their own copies
+    # of some of them, and binding to ours made the Sen kernel fail with std::bad_cast.
+    env.Append(LINKFLAGS=["-Wl,--no-undefined", "-Wl,--exclude-libs,ALL"])
 
