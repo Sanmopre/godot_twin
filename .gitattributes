@@ -1,0 +1,3 @@
+# Godot writes LF: keep LF in the working tree on every OS, so re-imports do not show as changes
+* text=auto eol=lf
+*.bat text eol=crlf
