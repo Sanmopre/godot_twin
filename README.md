@@ -147,6 +147,8 @@ The addon includes a physically based atmosphere in `addons/cesium_godot/atmosph
 | `latitude`, `longitude`, `height` | 43.263, -2.935, 1500 | Start position (degrees, metres above the WGS84 ellipsoid) |
 | `heading`, `pitch` | 0, -35 | Degrees clockwise from north; degrees, negative looks down |
 | `fly_controls` | on | Right mouse + mouse = look, WASD = move, Q/E = down/up, Shift = faster, wheel = zoom, middle click = reset zoom, Ctrl + wheel = speed |
+| `min_fly_speed` | 3 | Fly speed (m/s) near the ground; above that, 0.8 × the height above the terrain per second |
+| `terrain_floor`, `terrain_clearance` | on, 2 | With `fly_controls`: the camera stays this many metres above the tilesets' surface (needs `build_ray_data` or `create_physics_meshes`; water and other objects are not checked) |
 | `time_keys` | on | With a `CelestialClock`: PgUp/PgDn = ±1 hour, Home = time-lapse on/off |
 | `fallback_sun_light` | | Without `CelestialLights`: this light is kept at a fixed south-west, 50° sun |
 | `wheel_zoom` | on | The wheel narrows the field of view (off = the wheel changes the speed) |

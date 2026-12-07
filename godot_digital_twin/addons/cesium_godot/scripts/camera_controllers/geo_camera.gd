@@ -13,7 +13,9 @@ extends Camera3D
 ##
 ## Built-in free-fly controls (can be turned off with `fly_controls`):
 ##   hold the right mouse button and move the mouse to look around;
-##   WASD moves, Q/E goes down/up, Shift is faster;
+##   WASD moves, Q/E goes down/up, Shift is faster; the speed follows the height above the
+##   terrain (slower near the ground), and the camera stays `terrain_clearance` above the
+##   tilesets' surface (`terrain_floor`; water and non-tileset objects are not checked);
 ##   the mouse wheel zooms (narrows the field of view), middle click resets the zoom,
 ##   Ctrl + wheel changes the speed.
 ## Zoom: tiles are selected from the camera's projection, so a zoomed-in region loads the
@@ -48,6 +50,17 @@ signal moved
 @export var time_keys := true
 @export var mouse_sensitivity := 0.2
 @export var speed_factor := 1.0
+## Fly speed (m/s, before Shift and speed_factor) near the ground; it grows with the height above
+## the terrain (0.8 x that height per second).
+@export var min_fly_speed := 3.0
+
+@export_group("Terrain")
+## While fly_controls is on, the camera never goes below the tilesets' terrain surface plus
+## `terrain_clearance`. Water and anything that is not tileset geometry are not checked.
+## Needs tilesets with build_ray_data (or create_physics_meshes).
+@export var terrain_floor := true
+## Metres kept above the terrain surface.
+@export var terrain_clearance := 2.0
 
 @export_group("Zoom")
 ## The mouse wheel zooms (Ctrl + wheel then changes the speed). Off = the wheel changes the speed.
@@ -82,6 +95,9 @@ signal zoom_changed(zoom: float)
 
 ## Current magnification (1 = base_fov). Read only: use set_zoom().
 var zoom := 1.0
+## Ellipsoid height of the terrain under the camera, NAN when no loaded tile is under it.
+## Read only: updated every frame while fly_controls is on, or by terrain_height_now().
+var terrain_height := NAN
 var _zoom_target := 1.0
 var _shadow_light: DirectionalLight3D
 var _shadow_base := -1.0
@@ -161,6 +177,58 @@ func reset_zoom(instant := false) -> void:
 	set_zoom(1.0, instant)
 
 
+## Metres above the terrain under the camera (above the ellipsoid when no tile is under it).
+func height_above_terrain() -> float:
+	return height - terrain_height if not is_nan(terrain_height) else absf(height)
+
+
+## Queries the terrain under the camera now: a ray along the local vertical, from above the highest
+## terrain down to below sea level, against the tilesets. Sets and returns `terrain_height` (NAN = none).
+func terrain_height_now() -> float:
+	terrain_height = NAN
+	if georeference == null or not georeference.is_inside_tree():
+		return terrain_height
+	var top := maxf(max_terrain_height, 0.0) + 100.0
+	var bottom := -1000.0
+	if height > top + 10000.0:
+		return terrain_height # far above any terrain: not worth a ray
+	var up: Vector3 = get_enu_basis()[2]
+	# The camera is at the engine origin: points on its vertical are up * (h - height)
+	var from := up * (maxf(top, height + 10.0) - height)
+	var to := up * (bottom - height)
+	var best_t := INF
+	for tileset in tilesets:
+		if tileset == null or not tileset.is_inside_tree():
+			continue
+		var hit := {}
+		if tileset.build_ray_data:
+			hit = tileset.raycast(from, to)
+		elif tileset.create_physics_meshes:
+			hit = _raycast_colliders(tileset, from, to)
+		if not hit.is_empty():
+			var t: float = (hit.position - from).length()
+			if t < best_t:
+				best_t = t
+	if best_t < INF:
+		terrain_height = maxf(top, height + 10.0) - best_t
+	return terrain_height
+
+
+func _raycast_colliders(tileset: Cesium3DTileset, from: Vector3, to: Vector3) -> Dictionary:
+	var query := PhysicsRayQueryParameters3D.create(from, to)
+	query.hit_back_faces = true # tile colliders have an inverted winding
+	var exclude: Array[RID] = []
+	for attempt in 8:
+		query.exclude = exclude
+		var hit := get_world_3d().direct_space_state.intersect_ray(query)
+		if hit.is_empty():
+			return {}
+		if hit.collider is Node and tileset.is_ancestor_of(hit.collider):
+			return hit
+		exclude.append(hit.rid)
+	return {}
+
+
 ## East, North, Up at the camera, in engine space.
 func get_enu_basis() -> Array[Vector3]:
 	var lat := deg_to_rad(latitude)
@@ -211,11 +279,16 @@ func _process(delta: float) -> void:
 		if Input.is_key_pressed(KEY_E): move.y += 1
 		if Input.is_key_pressed(KEY_Q): move.y -= 1
 		if move != Vector3.ZERO:
-			# Speed scales with height so both street level and continent views work
-			var speed := clampf(absf(height) * 0.8, 15.0, 400000.0) * speed_factor
+			# Speed scales with the height above the terrain, so both street level and
+			# continent views work
+			var speed := clampf(height_above_terrain() * 0.8, min_fly_speed, 400000.0) * speed_factor
 			if Input.is_key_pressed(KEY_SHIFT):
 				speed *= 5.0
 			move_local(move.normalized() * speed * delta)
+		# Every frame, not only when moving: finer tiles can raise the surface under the camera
+		terrain_height_now()
+		if terrain_floor and not is_nan(terrain_height) and height < terrain_height + terrain_clearance:
+			set_lla(latitude, longitude, terrain_height + terrain_clearance)
 	if zoom != _zoom_target:
 		if zoom_smoothing <= 0.0 or absf(log(_zoom_target / zoom)) < 0.001:
 			zoom = _zoom_target
