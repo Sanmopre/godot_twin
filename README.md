@@ -38,8 +38,8 @@ Windows and Linux (x86_64).
 
 ### 1. Clone the repository
 ```bash
-git clone https://github.com/Sanmopre/Godot-Digital-Twin.git
-cd Godot-Digital-Twin
+git clone https://github.com/Sanmopre/godot_twin.git
+cd godot_twin
 ```
 
 ### 2. Build
