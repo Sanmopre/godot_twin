@@ -12,7 +12,11 @@ A Godot 4.7 GDExtension and addon for building digital twins of real places: str
 - **Celestial clock.** Real sun and moon positions (including the moon phase) and ~9000 real stars for any date and time.
 - **Volumetric clouds.** A cloud layer lit by the sun, moon and sky, drifting with the wind.
 - **Ocean.** FFT wind waves and whitecaps on the sea, waves breaking on the coast, sea state from the wind.
-- **Physics.** Tiles get collision shapes for Godot physics and character interaction.
+- **Weather.** Rain, hail and snow particles around every camera, driven by the Atmosphere's Weather group.
+- **Airport lights.** Light materials glow (KHR_materials_emissive_strength) and each lamp gets a sprite that keeps
+  its size and brightness with distance, so runway rows stay visible as points.
+- **Ray queries.** `Cesium3DTileset.raycast()` against the tiles shown, without physics (BVH built on the load worker).
+- **Physics.** Tiles can also get collision shapes for Godot physics and character interaction.
 
 ## Supported Platforms
 Windows and Linux (x86_64).
@@ -297,6 +301,40 @@ Add an **Ocean** node and set its `tileset`, `georeference` and (optionally) `at
 - adds a **ShoreField** that finds the coastline (open edges of the sea tiles; a ray through the terrain just outside tells the coast from a cut between tiles, so it needs `create_physics_meshes`) and turns it, by jump flooding, into the distance to the coast in an 8 km square around the camera. The shader rolls wave fronts towards the coast there, breaks them into foam and ends them in a swash line. Coast next to land that is not loaded yet (out of view) gets its shore waves once it loads.
 
 The ocean material carries the meta `water = true`, for tools that classify surfaces (e.g. terrain height queries).
+
+## Weather (rain, hail, snow)
+
+The `Atmosphere` node's **Weather** group (precipitation type, intensity, wind speed and direction, particle scale)
+drives a `Precipitation` node: two particle boxes per eyepoint that tile space around each camera and move with the
+camera's ECEF displacement, so the floating origin does not drag them. Visual only: the ground is not affected.
+
+## Airport lights
+
+Materials whose glTF `extras` carry `light` are light materials (e.g. the airport lights of a
+[spain-tiler](https://github.com/Sanmopre/spain_tileset_generator) tileset):
+
+- `KHR_materials_emissive_strength` is read into the emission energy;
+- `Cesium3DTileset.light_emission_scale` multiplies their emission, also for the lights already loaded (e.g. brighter
+  at night);
+- `light_sprites` (default on): each lamp also gets a camera-facing quad, built on the load worker. Its shader keeps
+  it at least 4 px wide, dims it once it is larger than the lamp so distant rows stay points, and fades it out at
+  6-15 km. Size and fade follow each camera's zoom (`reference_fov`, 75°).
+
+## Ray queries (terrain height, line of sight)
+
+With `build_ray_data` on, each tile's triangles and a BVH are built on the load worker, and
+`Cesium3DTileset.raycast(from, to, exclude = [])` queries the tiles shown now (about 0.03 ms per ray over ~1000 tiles).
+It gives the same hits as the physics shapes without their main-thread cost, which caused load hitches; use it for
+height-above-terrain and line-of-sight queries. `Cesium3DTile.get_ray_faces()` returns a tile's triangles from the same
+data. `GeoCamera.terrain_floor` and the ocean's ShoreField use it when it is on.
+
+## Development notes
+
+- The repository keeps LF line endings in the working tree (`.gitattributes`), so Godot re-imports do not show up as
+  changes on Windows.
+- Linux builds link the static libraries as a group and hide their symbols (`-Wl,--exclude-libs,ALL`): otherwise
+  libstdc++/spdlog/fmt symbols leak out of the `.so` and break other native libraries in the same process (e.g. the
+  Sen kernel used by [Iris](https://github.com/Sanmopre/Iris)).
 
 ## Limitations
 
