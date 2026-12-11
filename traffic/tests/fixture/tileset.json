@@ -1,0 +1,38 @@
+{
+ "asset": {
+  "version": "1.1"
+ },
+ "geometricError": 500,
+ "root": {
+  "boundingVolume": {
+   "region": [
+    -0.05248267843269217,
+    0.6980376298714654,
+    -0.0522370766869676,
+    0.6982257717239981,
+    -10.0,
+    30.0
+   ]
+  },
+  "geometricError": 100,
+  "refine": "ADD",
+  "children": [
+   {
+    "boundingVolume": {
+     "region": [
+      -0.05248267843269217,
+      0.6980376298714654,
+      -0.0522370766869676,
+      0.6982257717239981,
+      -10.0,
+      30.0
+     ]
+    },
+    "geometricError": 50,
+    "content": {
+     "uri": "roads/tileset.json"
+    }
+   }
+  ]
+ }
+}

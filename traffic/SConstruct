@@ -1,0 +1,73 @@
+#!/usr/bin/env python
+# Optional traffic module of godot_twin (sumo.md): builds, separately from the core,
+#   godot_digital_twin/addons/twin_traffic/lib/TwinTraffic.<platform>.<target>.<arch>.<dll|so>   the GDExtension
+#   godot_digital_twin/addons/twin_traffic/lib/traffic_cli.<...>[.exe]                         network/sim test tool
+# and copies SUMO's runtime (libsumocpp, netconvert and their libraries) next to them.
+#
+#   traffic/tools/fetch_sumo.sh                      once: SUMO into traffic/third_party/sumo
+#   scons -C traffic target=template_release         (or traffic/build.bat / traffic/build.sh)
+#
+# Uses the godot-cpp checkout of the core build (godot_twin/godot-cpp; cloned at the core's tag if missing).
+import os
+
+ROOT = Dir("#").abspath  # traffic/
+TWIN = os.path.dirname(ROOT)
+SUMO = os.path.join(ROOT, "third_party", "sumo")
+ADDON_LIB = os.path.join(TWIN, "godot_digital_twin", "addons", "twin_traffic", "lib")
+
+if not os.path.isfile(os.path.join(SUMO, "VERSION")):
+    print("SUMO is not in traffic/third_party/sumo: run traffic/tools/fetch_sumo.sh first")
+    Exit(1)
+if not os.path.isfile(os.path.join(TWIN, "godot-cpp", "SConstruct")):
+    # The core build clones it (CesiumBuildUtils.clone_bindings_repo_if_needed): the same tag here
+    import subprocess
+    print("Cloning godot-cpp 10.0.0-stable into godot_twin/godot-cpp")
+    subprocess.check_call(["git", "clone", "--depth", "1", "--branch", "10.0.0-stable",
+                           "https://github.com/godotengine/godot-cpp", os.path.join(TWIN, "godot-cpp")])
+
+api_version = ARGUMENTS.get("api_version", "4.7")
+Export("api_version")
+env = SConscript(os.path.join(TWIN, "godot-cpp", "SConstruct"))
+env = env.Clone()
+
+windows = env["platform"] == "windows"
+if windows:
+    env.Append(CXXFLAGS=["/std:c++20", "/Zc:__cplusplus", "/utf-8", "/EHsc"])
+    env.Append(CPPDEFINES=["NOMINMAX", "_CRT_SECURE_NO_WARNINGS"])
+    env.Append(LIBPATH=[os.path.join(SUMO, "lib")], LIBS=["libsumocpp"])
+else:
+    env.Append(CXXFLAGS=["-std=c++20", "-fexceptions"])
+    env.Append(LIBPATH=[os.path.join(SUMO, "bin")], LIBS=["sumocpp"])
+    # SUMO's libraries are next to the extension (and next to the executable in exports)
+    # (static archives' symbols hidden, as in the core build: leaked godot-cpp/STL symbols break other libraries)
+    env.Append(LINKFLAGS=["-pthread", "-Wl,-rpath,'$$ORIGIN'", "-Wl,--disable-new-dtags", "-Wl,--exclude-libs,ALL"])
+    env.Append(CCFLAGS=["-pthread"])
+env.Append(CPPPATH=[os.path.join(ROOT, "src"), os.path.join(SUMO, "include")])
+
+core_sources = [os.path.join(ROOT, "src", "core", f) for f in
+                ["json.cpp", "glb.cpp", "geo.cpp", "process.cpp", "road_network.cpp", "traffic_engine.cpp"]]
+godot_sources = Glob(os.path.join(ROOT, "src", "godot", "*.cpp"))
+core_objects = [env.SharedObject(os.path.join(ROOT, "build", env["suffix"][1:], os.path.basename(f)[:-4]), f)
+                for f in core_sources]
+
+library = env.SharedLibrary(
+    os.path.join(ADDON_LIB, "TwinTraffic{}{}".format(env["suffix"], env["SHLIBSUFFIX"])),
+    source=core_objects + godot_sources,
+)
+
+cli_env = env.Clone()
+cli = cli_env.Program(
+    os.path.join(ADDON_LIB, "traffic_cli{}{}".format(env["suffix"], env["PROGSUFFIX"])),
+    source=core_objects + [os.path.join(ROOT, "cli", "traffic_cli.cpp")],
+)
+
+# SUMO's runtime next to the extension
+sumo_bin = os.path.join(SUMO, "bin")
+runtime = env.Install(ADDON_LIB, [os.path.join(sumo_bin, f) for f in sorted(os.listdir(sumo_bin))])
+licenses = env.Install(os.path.join(TWIN, "godot_digital_twin", "addons", "twin_traffic", "LICENSES", "sumo"),
+                       [os.path.join(SUMO, "LICENSE")] + ([os.path.join(SUMO, "NOTICE.md")]
+                                                         if os.path.isfile(os.path.join(SUMO, "NOTICE.md")) else []))
+
+Default([library, cli, runtime, licenses])
+Alias("cli", [cli, runtime])
+Alias("extension", [library, runtime, licenses])

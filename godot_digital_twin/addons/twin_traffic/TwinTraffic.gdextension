@@ -1,0 +1,49 @@
+[configuration]
+
+; Optional traffic module of godot_twin (traffic/, sumo.md): visual-only cars and pedestrians simulated by SUMO.
+; Built separately from the core (traffic/SConstruct); delete this addon folder to leave it out.
+entry_symbol = "twin_traffic_library_init"
+compatibility_minimum = "4.7"
+reloadable = false
+
+[libraries]
+windows.debug.x86_64 = "res://addons/twin_traffic/lib/TwinTraffic.windows.template_debug.x86_64.dll"
+windows.release.x86_64 = "res://addons/twin_traffic/lib/TwinTraffic.windows.template_release.x86_64.dll"
+linux.debug.x86_64 = "res://addons/twin_traffic/lib/libTwinTraffic.linux.template_debug.x86_64.so"
+linux.release.x86_64 = "res://addons/twin_traffic/lib/libTwinTraffic.linux.template_release.x86_64.so"
+
+[dependencies]
+; SUMO (EPL-2.0): libsumocpp, netconvert and the libraries they load, copied next to the exported executable.
+; Windows: the closure of the official release (traffic/tools/fetch_sumo.sh); Linux: the lean source build.
+windows.x86_64 = {
+    "res://addons/twin_traffic/lib/arrow.dll" : "",
+    "res://addons/twin_traffic/lib/bz2.dll" : "",
+    "res://addons/twin_traffic/lib/fmt.dll" : "",
+    "res://addons/twin_traffic/lib/fox-16.dll" : "",
+    "res://addons/twin_traffic/lib/iconv-2.dll" : "",
+    "res://addons/twin_traffic/lib/intl-8.dll" : "",
+    "res://addons/twin_traffic/lib/jpeg.dll" : "",
+    "res://addons/twin_traffic/lib/libcrypto.dll" : "",
+    "res://addons/twin_traffic/lib/libcurl.dll" : "",
+    "res://addons/twin_traffic/lib/liblzma.dll" : "",
+    "res://addons/twin_traffic/lib/libpng16.dll" : "",
+    "res://addons/twin_traffic/lib/libsharpyuv.dll" : "",
+    "res://addons/twin_traffic/lib/libssl.dll" : "",
+    "res://addons/twin_traffic/lib/libsumocpp.dll" : "",
+    "res://addons/twin_traffic/lib/libwebp.dll" : "",
+    "res://addons/twin_traffic/lib/lz4.dll" : "",
+    "res://addons/twin_traffic/lib/netconvert.exe" : "",
+    "res://addons/twin_traffic/lib/parquet.dll" : "",
+    "res://addons/twin_traffic/lib/proj_9.dll" : "",
+    "res://addons/twin_traffic/lib/sqlite3.dll" : "",
+    "res://addons/twin_traffic/lib/thriftmd.dll" : "",
+    "res://addons/twin_traffic/lib/tiff.dll" : "",
+    "res://addons/twin_traffic/lib/xerces-c_3_3.dll" : "",
+    "res://addons/twin_traffic/lib/z.dll" : "",
+    "res://addons/twin_traffic/lib/zstd.dll" : ""
+}
+linux.x86_64 = {
+    "res://addons/twin_traffic/lib/libsumocpp.so" : "",
+    "res://addons/twin_traffic/lib/netconvert" : "",
+    "res://addons/twin_traffic/lib/libxerces-c-3.2.so" : ""
+}

@@ -55,3 +55,9 @@ godot_digital_twin/addons/cesium_godot/lib/*
 # Notes and plans stay local: only READMEs are tracked
 *.md
 !README.md
+
+# Traffic module (traffic/): SUMO fetched or built by traffic/tools/fetch_sumo.sh, objects, and the built
+# extension with SUMO's runtime copied next to it
+traffic/third_party/
+traffic/build/
+godot_digital_twin/addons/twin_traffic/lib/

@@ -328,6 +328,12 @@ It gives the same hits as the physics shapes without their main-thread cost, whi
 height-above-terrain and line-of-sight queries. `Cesium3DTile.get_ray_faces()` returns a tile's triangles from the same
 data. `GeoCamera.terrain_floor` and the ocean's ShoreField use it when it is on.
 
+## Road traffic (optional module)
+
+`traffic/` builds a separate extension, `addons/twin_traffic` (`TrafficSimulation`): visual-only cars and
+pedestrians on the tileset's roads inside a circle, simulated by SUMO, offline. It is not part of the core build and
+can be deleted. See [traffic/README.md](traffic/README.md).
+
 ## Development notes
 
 - The repository keeps LF line endings in the working tree (`.gitattributes`), so Godot re-imports do not show up as

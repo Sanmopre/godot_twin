@@ -1,0 +1,26 @@
+{
+ "asset": {
+  "version": "1.1",
+  "extras": {
+   "layer": "roads"
+  }
+ },
+ "geometricError": 50,
+ "root": {
+  "boundingVolume": {
+   "region": [
+    -0.05248267843269217,
+    0.6980376298714654,
+    -0.0522370766869676,
+    0.6982257717239981,
+    -10.0,
+    30.0
+   ]
+  },
+  "geometricError": 0,
+  "refine": "ADD",
+  "content": {
+   "uri": "roads.glb"
+  }
+ }
+}

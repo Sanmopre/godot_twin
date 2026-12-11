@@ -1,0 +1,9 @@
+The car models in this folder (compact, coupe, hatchback, minivan, offroad, pickup, sedan, sport, suv, wagon) come from
+
+  "Generic passenger car pack" (https://skfb.ly/6sUFy) by Comrade1280,
+  licensed under Creative Commons Attribution 4.0 (http://creativecommons.org/licenses/by/4.0/).
+
+Changed from the original (allowed by CC BY 4.0): split into one file per car, recentred (metres, +Y up, +Z forward,
+ground at y = 0), nodes and materials renamed. Each folder's LICENSE names its car.
+
+Credit the author when the models are shown or redistributed.
