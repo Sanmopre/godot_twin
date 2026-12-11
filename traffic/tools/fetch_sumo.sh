@@ -44,8 +44,12 @@ if [ "$WINDOWS" = 1 ] && [ "${SUMO_FROM_SOURCE:-0}" != 1 ]; then
   ZIP="sumo-win64-$VERSION.zip"
   fetch "https://sumo.dlr.de/releases/$VERSION/$ZIP" "$ZIP"
   rm -rf "$DL/unzip" && mkdir -p "$DL/unzip"
-  # (some unzip builds do not let * match "/": exclude what is not needed instead of listing what is)
-  unzip -q "$DL/$ZIP" -x "*/docs/*" "*/tools/*" "*/data/*" -d "$DL/unzip"
+  # (Python, not unzip: CI runners' Git Bash has no unzip) everything but the docs, tools and data folders
+  python - "$DL/$ZIP" "$DL/unzip" <<'EOF'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    z.extractall(sys.argv[2], [m for m in z.namelist() if m.split("/")[1:2] not in (["docs"], ["tools"], ["data"])])
+EOF
   SRC="$DL/unzip/sumo-win64-$VERSION"
   cp -r "$SRC/include/libsumo" "$DEST/include/"
   cp "$SRC/bin/libsumocpp.lib" "$DEST/lib/"

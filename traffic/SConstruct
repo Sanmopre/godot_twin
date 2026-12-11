@@ -28,6 +28,10 @@ if not os.path.isfile(os.path.join(TWIN, "godot-cpp", "SConstruct")):
 api_version = ARGUMENTS.get("api_version", "4.7")
 Export("api_version")
 env = SConscript(os.path.join(TWIN, "godot-cpp", "SConstruct"))
+# Built from here, godot-cpp's objects have long absolute paths: its archive command passes Linux's 128 KB limit for
+# one argument (sh -c "<command>"). A response file instead (Windows already uses one).
+if env["platform"] != "windows":
+    env["ARCOM"] = "${TEMPFILE('$AR $ARFLAGS $TARGET $SOURCES', '$ARCOMSTR')}"
 env = env.Clone()
 
 windows = env["platform"] == "windows"
