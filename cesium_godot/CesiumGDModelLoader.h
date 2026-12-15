@@ -82,6 +82,12 @@ struct TileMaterialData {
 	/// glTF material extras.light == true: a light fixture (e.g. airport lights), whose emission the tileset
 	/// also scales by its light_emission_scale.
 	bool light = false;
+	/// glTF material extras.spain_material: what the surface is made of (an id of the tileset's materials.json,
+	/// e.g. "asphalt"), for sensor simulations. Kept on the Godot material as meta "spain_material".
+	std::string surfaceMaterial;
+	/// glTF material extras.landcover_class_texture (a texture index): a per-texel land-cover class map (terrain),
+	/// kept on the Godot material as meta "landcover_class_texture" (an L8 texture: class id = value x 255).
+	int32_t classImage = -1;
 };
 
 /// How tile materials are turned into Godot materials (main thread).

@@ -366,6 +366,14 @@ TileMaterialData extract_material(const Model& model, const CesiumGltf::Material
 	result.castShadows = shadowIt != material.extras.end() && shadowIt->second.isBool() ? shadowIt->second.getBool() : !result.water;
 	auto lightIt = material.extras.find("light");
 	result.light = lightIt != material.extras.end() && lightIt->second.isBool() && lightIt->second.getBool();
+	auto surfaceIt = material.extras.find("spain_material");
+	if (surfaceIt != material.extras.end() && surfaceIt->second.isString()) {
+		result.surfaceMaterial = surfaceIt->second.getString();
+	}
+	auto classIt = material.extras.find("landcover_class_texture");
+	if (classIt != material.extras.end() && classIt->second.isNumber()) {
+		result.classImage = useImage(image_index_for_texture(model, classIt->second.getSafeNumberOrDefault<int32_t>(-1), nullptr));
+	}
 	return result;
 }
 
@@ -1134,6 +1142,7 @@ public:
 		// never outlives the images its key refers to.
 		texture(materialData.baseColorImage);
 		texture(materialData.emissiveImage);
+		texture(materialData.classImage);
 
 		const std::string key = material_key(materialData, hasColors, forceUnshaded);
 		Ref<StandardMaterial3D> material = m_cache.acquire(key);
@@ -1141,6 +1150,14 @@ public:
 			material = create_material(materialData, hasColors, m_textures);
 			if (forceUnshaded) {
 				material->set_shading_mode(BaseMaterial3D::SHADING_MODE_UNSHADED);
+			}
+			// What the surface is made of, for sensor simulations (not used for drawing)
+			if (!materialData.surfaceMaterial.empty()) {
+				material->set_meta("spain_material", String::utf8(materialData.surfaceMaterial.c_str()));
+			}
+			if (materialData.classImage >= 0 && materialData.classImage < static_cast<int32_t>(m_textures.size()) &&
+					m_textures[materialData.classImage].is_valid()) {
+				material->set_meta("landcover_class_texture", m_textures[materialData.classImage]);
 			}
 			if (materialData.light) {
 				// The glTF strength is kept, so the tileset can rescale it (Cesium3DTileset::set_light_emission_scale)
@@ -1199,6 +1216,8 @@ public:
 		append(m.doubleSided);
 		append(hasColors);
 		append(forceUnshaded);
+		append(image_identity(m.classImage));
+		key += "|" + m.surfaceMaterial;
 		return key;
 	}
 
