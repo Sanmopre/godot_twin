@@ -125,8 +125,11 @@ static func is_sea_tile(tile: Node, sea_id := "coastline") -> bool:
 	if not md.has("osm_id"):
 		return false
 	var ids = md["osm_id"].get_value()
-	if ids is String:
-		return ids == sea_id
+	# A tile without values (null), one value, or a list of them
+	if ids == null:
+		return false
+	if not (ids is Array or typeof(ids) >= TYPE_PACKED_BYTE_ARRAY):
+		return str(ids) == sea_id
 	for id in ids:
 		if str(id) == sea_id:
 			return true

@@ -2,7 +2,8 @@ class_name VolumetricClouds
 extends Node
 ## Volumetric cloud layer around the globe, lit by the Atmosphere (sun, moon, sky) and
 ## hazed like the terrain. Add it next to the Atmosphere node; it puts a
-## VolumetricCloudsEffect on the same WorldEnvironment compositor, after the aerial perspective.
+## VolumetricCloudsEffect (and its composite half) on the same WorldEnvironment compositor, after
+## the aerial perspective.
 ##
 ## The cloud shape and march follow SunshineClouds2 (MIT, see LICENSE_SunshineClouds2.txt);
 ## the layer is a spherical shell and the noise lives in Earth-fixed space (ECEF), so the
@@ -61,6 +62,7 @@ extends Node
 @export_range(0.0, 0.95) var accumulation := 0.8
 
 var _effect: VolumetricCloudsEffect
+var _composite_effect: VolumetricCloudsEffect
 var _noise := {}            # name -> Texture
 var _noise_ready := false
 var _anchor_ecef := PackedFloat64Array()
@@ -93,6 +95,7 @@ func _exit_tree() -> void:
 			var compositor := atmosphere.world_environment.compositor
 			var effects := compositor.compositor_effects
 			effects.erase(_effect)
+			effects.erase(_composite_effect)
 			compositor.compositor_effects = effects
 
 
@@ -113,6 +116,8 @@ func _install_effect() -> void:
 	# Right after the aerial perspective: the scene behind is hazed, the clouds haze themselves
 	var index := effects.find(atmosphere.get_aerial_perspective_effect())
 	effects.insert(index + 1 if index >= 0 else effects.size(), _effect)
+	_composite_effect = _effect.make_composite()
+	effects.insert(effects.find(_effect) + 1, _composite_effect)
 	environment.compositor.compositor_effects = effects
 
 

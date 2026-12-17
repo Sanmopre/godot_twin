@@ -1,17 +1,20 @@
 @tool
 class_name VolumetricCloudsEffect
 extends CompositorEffect
-## Volumetric clouds as a compositor effect (post-transparent). Created and fed every frame
-## by the VolumetricClouds node; runs after AerialPerspectiveEffect, so the terrain behind
-## the clouds is already hazed and the clouds carry their own haze.
-## Post-transparent so that translucent tile materials (glTF BLEND, e.g. water) are drawn
-## before the clouds and stay behind them; they write no depth, so the clouds' depth cut
-## uses the opaque surface under them (the seabed or the ground sphere).
+## Volumetric clouds as a compositor effect in two halves. Created and fed every frame by the
+## VolumetricClouds node; runs after AerialPerspectiveEffect, so the terrain behind the clouds
+## is already hazed and the clouds carry their own haze.
 ##
-## Pass 1 (cloud_shaders.gd MARCH) ray-marches at reduced resolution into a raw buffer;
+## This half runs before the transparent pass, against the opaque depth only:
+## pass 1 (cloud_shaders.gd MARCH) ray-marches at reduced resolution into a raw buffer;
 ## pass 2 (RESOLVE) filters it spatially and accumulates it over time into a ping-pong pair
-## of history buffers; pass 3 (COMPOSITE) blends the result over the scene at full
-## resolution, cut by the scene depth.
+## of history buffers; pass 3 (PREPARE) keeps the opaque depth and clears the colour's alpha.
+## The other half (make_composite(), post-transparent) blends the result over the scene at
+## full resolution (COMPOSITE), cut by the opaque depth, so translucent tile materials (glTF
+## BLEND, e.g. water), which write no depth, stay behind the clouds. Translucent effects that
+## write their depth (IrisFx's cloud masks: smoke, fire, flares) are split: the cloud in front
+## of them covers them, the cloud behind them shows through them by the coverage they left in
+## the colour's alpha.
 ##
 ## Several viewports (GeoViewCamera multi-view) share this effect: the temporal history, the
 ## previous camera and the buffers are kept per viewport (per RenderSceneBuffersRD), so each
@@ -53,6 +56,8 @@ var _nearest := RID()
 var _frame := 0
 # Per-viewport state: RenderSceneBuffersRD instance id -> ViewState
 var _views := {}
+# On the composite half: the march half whose results it blends (make_composite())
+var _march: VolumetricCloudsEffect
 # Views not rendered for this many callbacks are freed (viewport removed or disabled)
 const VIEW_TIMEOUT := 600
 
@@ -64,6 +69,13 @@ class ViewState:
 	var data := [RID(), RID()]
 	var raw_color := RID()
 	var raw_data := RID()
+	# Opaque depth (full resolution), kept before the transparent pass
+	var opaque_depth := RID()
+	var full_size := Vector2i.ZERO
+	# Marched this frame, for the composite half
+	var marched := false
+	var composite_index := 0
+	var inv_projection := Projection()
 	var size := Vector2i.ZERO
 	var ping := 0
 	var last_used := 0
@@ -75,17 +87,27 @@ class ViewState:
 	var has_prev := false
 
 	func rids() -> Array[RID]:
-		return [color[0], color[1], data[0], data[1], raw_color, raw_data, params_buffer, composite_buffer]
+		return [color[0], color[1], data[0], data[1], raw_color, raw_data, opaque_depth, params_buffer,
+				composite_buffer]
 
 
 func _init() -> void:
-	effect_callback_type = EFFECT_CALLBACK_TYPE_POST_TRANSPARENT
+	effect_callback_type = EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT
 	access_resolved_color = true
 	access_resolved_depth = true
 
 
+## The post-transparent half that blends this effect's clouds over the scene: put it in the compositor after the
+## transparent pass's other users of depth, with this effect before it.
+func make_composite() -> VolumetricCloudsEffect:
+	var composite := VolumetricCloudsEffect.new()
+	composite.effect_callback_type = EFFECT_CALLBACK_TYPE_POST_TRANSPARENT
+	composite._march = self
+	return composite
+
+
 func _notification(what: int) -> void:
-	if what == NOTIFICATION_PREDELETE and _rd != null:
+	if what == NOTIFICATION_PREDELETE and _rd != null and _march == null:
 		# No method calls on self here: the script instance is already being torn down
 		for key in _views:
 			for rid in _views[key].rids():
@@ -109,7 +131,8 @@ func _ensure_pipelines() -> bool:
 	if _rd == null:
 		_failed = true
 		return false
-	var sources := {&"march": CloudShaders.MARCH, &"resolve": CloudShaders.RESOLVE, &"composite": CloudShaders.COMPOSITE}
+	var sources := {&"march": CloudShaders.MARCH, &"resolve": CloudShaders.RESOLVE, &"prepare": CloudShaders.PREPARE,
+			&"composite": CloudShaders.COMPOSITE}
 	for key in sources:
 		var source := RDShaderSource.new()
 		source.language = RenderingDevice.SHADER_LANGUAGE_GLSL
@@ -169,7 +192,12 @@ func _free_targets(view: ViewState) -> void:
 	view.raw_data = RID()
 
 
-func _ensure_targets(view: ViewState, size: Vector2i) -> void:
+func _ensure_targets(view: ViewState, size: Vector2i, full: Vector2i) -> void:
+	if full != view.full_size or not view.opaque_depth.is_valid():
+		if view.opaque_depth.is_valid():
+			_rd.free_rid(view.opaque_depth)
+		view.full_size = full
+		view.opaque_depth = _create_target(full, RenderingDevice.DATA_FORMAT_R32_SFLOAT)
 	if size == view.size and view.color[0].is_valid():
 		return
 	_free_targets(view)
@@ -201,7 +229,12 @@ func _resources_ready() -> bool:
 
 
 func _render_callback(callback_type: int, render_data: RenderData) -> void:
-	if callback_type != effect_callback_type or not active or not _resources_ready():
+	if callback_type != effect_callback_type:
+		return
+	if _march != null:
+		_march._composite(render_data)
+		return
+	if not active or not _resources_ready():
 		return
 	if not _ensure_pipelines():
 		return
@@ -221,7 +254,7 @@ func _render_callback(callback_type: int, render_data: RenderData) -> void:
 		for key in _views:
 			_views[key].reset = true
 	var state := _view_state(buffers)
-	_ensure_targets(state, low)
+	_ensure_targets(state, low, full)
 
 	var cam := scene_data.get_cam_transform()
 	var projection := scene_data.get_cam_projection()
@@ -296,8 +329,35 @@ func _render_callback(callback_type: int, render_data: RenderData) -> void:
 	]
 	_dispatch(&"resolve", resolve_uniforms, low)
 
+	var prepare_uniforms: Array[RDUniform] = [
+		_u(RenderingDevice.UNIFORM_TYPE_IMAGE, 0, [buffers.get_color_layer(view)]),
+		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, [_nearest, buffers.get_depth_layer(view)]),
+		_u(RenderingDevice.UNIFORM_TYPE_IMAGE, 2, [state.opaque_depth]),
+	]
+	_dispatch(&"prepare", prepare_uniforms, full)
+	state.marched = true
+	state.composite_index = current
+	state.inv_projection = inv_projection
+
+
+## The composite half's work (post-transparent), on the state the march left for this viewport this frame.
+func _composite(render_data: RenderData) -> void:
+	if not active or _pipelines.is_empty():
+		return
+	var buffers := render_data.get_render_scene_buffers() as RenderSceneBuffersRD
+	if buffers == null:
+		return
+	var state: ViewState = _views.get(buffers.get_instance_id())
+	if state == null or not state.marched:
+		return
+	state.marched = false
+	var full := buffers.get_internal_size()
+	if full != state.full_size:
+		return
+	var view := 0
+	var current: int = state.composite_index
 	var composite := PackedFloat32Array()
-	_append_projection(composite, inv_projection)
+	_append_projection(composite, state.inv_projection)
 	composite.append_array([float(full.x), float(full.y), 0.0, 0.0])
 	var cbytes := composite.to_byte_array()
 	_rd.buffer_update(state.composite_buffer, 0, cbytes.size(), cbytes)
@@ -307,6 +367,7 @@ func _render_callback(callback_type: int, render_data: RenderData) -> void:
 		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, [_nearest, state.data[current]]),
 		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, [_nearest, buffers.get_depth_layer(view)]),
 		_u(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, 4, [state.composite_buffer]),
+		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, [_nearest, state.opaque_depth]),
 	]
 	_dispatch(&"composite", composite_uniforms, full)
 

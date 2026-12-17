@@ -418,6 +418,32 @@ void main() {
 """
 
 ## Composite pass, full resolution: scene * (1 - alpha) + cloud colour, cut by scene depth.
+## Before the transparent pass: keeps the opaque depth (the march's), and clears the colour's alpha so that the
+## translucent effects leave their coverage in it (blend_mix: a + dst.a (1 - a); IrisFx's cloud masks add the glow).
+const PREPARE := """
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0, rgba16f) uniform restrict image2D color_image;
+layout(set = 0, binding = 1) uniform sampler2D depth_texture;
+layout(set = 0, binding = 2, r32f) uniform restrict writeonly image2D opaque_depth;
+
+void main() {
+	ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 size = imageSize(color_image);
+	if (id.x >= size.x || id.y >= size.y) {
+		return;
+	}
+	imageStore(opaque_depth, id, vec4(texelFetch(depth_texture, id, 0).r));
+	vec4 color = imageLoad(color_image, id);
+	color.a = 0.0;
+	imageStore(color_image, id, color);
+}
+"""
+
+## After the transparent pass: blends the clouds over the scene, cut by the opaque depth. Where a translucent effect
+## wrote its depth in front of the opaque surface (IrisFx's cloud masks), the cloud in front of the effect goes over
+## it and the cloud behind it shows through it by what the effect leaves uncovered (the colour's alpha). Restores
+## the alpha.
 const COMPOSITE := """
 #version 450
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -429,6 +455,18 @@ layout(set = 0, binding = 4, std430) restrict readonly buffer CompositeParams {
 	mat4 inv_projection;
 	vec4 sizes; // xy full resolution
 } k;
+layout(set = 0, binding = 5) uniform sampler2D opaque_depth;
+
+// Share of the cloud in front of a surface at this depth (reversed Z, 0 = nothing)
+float in_front(float depth, vec2 uv, vec4 data) {
+	if (depth <= 0.0) {
+		return 1.0;
+	}
+	vec4 vp = k.inv_projection * vec4(uv * 2.0 - 1.0, depth, 1.0);
+	float dist = length(vp.xyz / vp.w);
+	// Geometry in front of the cloud hides it; partially when it is inside the cloud
+	return dist <= data.x ? 0.0 : smoothstep(data.x, max(data.y, data.x + 1.0), dist);
+}
 
 void main() {
 	ivec2 id = ivec2(gl_GlobalInvocationID.xy);
@@ -437,21 +475,24 @@ void main() {
 		return;
 	}
 	vec2 uv = (vec2(id) + 0.5) / vec2(size);
-	vec4 cloud = textureLod(cloud_color, uv, 0.0);
-	if (cloud.a <= 0.0) {
-		return;
-	}
-	float depth = texelFetch(depth_texture, id, 0).r;
-	float visible = 1.0;
-	if (depth > 0.0) {
-		vec4 vp = k.inv_projection * vec4(uv * 2.0 - 1.0, depth, 1.0);
-		float scene_dist = length(vp.xyz / vp.w);
-		vec4 data = textureLod(cloud_data, uv, 0.0);
-		// Geometry in front of the cloud hides it; partially when it is inside the cloud
-		visible = scene_dist <= data.x ? 0.0 : smoothstep(data.x, max(data.y, data.x + 1.0), scene_dist);
-	}
 	vec4 color = imageLoad(color_image, id);
-	color.rgb = color.rgb * (1.0 - cloud.a * visible) + cloud.rgb * visible;
+	float covered = clamp(color.a, 0.0, 1.0);
+	color.a = 1.0;
+	vec4 cloud = textureLod(cloud_color, uv, 0.0);
+	if (cloud.a > 0.0 || cloud.r + cloud.g + cloud.b > 0.0) {
+		vec4 data = textureLod(cloud_data, uv, 0.0);
+		float opaque = texelFetch(opaque_depth, id, 0).r;
+		float depth = texelFetch(depth_texture, id, 0).r;
+		float visible = in_front(opaque, uv, data);
+		if (depth > opaque) {
+			// An effect in front of the opaque surface: the cloud behind it first, through what it leaves uncovered
+			float front = min(in_front(depth, uv, data), visible);
+			float behind = (visible - front) * (1.0 - covered);
+			color.rgb = color.rgb * (1.0 - cloud.a * behind) + cloud.rgb * behind;
+			visible = front;
+		}
+		color.rgb = color.rgb * (1.0 - cloud.a * visible) + cloud.rgb * visible;
+	}
 	imageStore(color_image, id, color);
 }
 """
