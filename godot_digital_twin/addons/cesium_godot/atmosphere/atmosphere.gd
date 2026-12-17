@@ -12,7 +12,9 @@ extends Node
 ##   from the illuminance at the camera, so day, twilight and night all land in the display
 ##   range (and in the 16-bit colour buffer) while nights still read darker than days.
 ## - Provides the light colours and intensities for CelestialLights.
-## - Weather: rain, hail or snow particles around the cameras (a Precipitation child).
+## - Weather: rain, hail or snow particles around the cameras (a Precipitation child); visibility (haze in the
+##   atmosphere's medium, so the sky, the sun's colour, the aerial perspective and the clouds' haze all follow it)
+##   and a fog layer with a base and a top (analytic, in the aerial perspective and the clouds).
 ##
 ## Requires the CesiumGeoreference to use the local East-Up-South frame with the camera
 ## at the origin (GeoFlyCamera does this), so that "up" at the camera is +Y.
@@ -21,6 +23,8 @@ const LutShaders := preload("atmosphere_lut_shaders.gd")
 const SKY_SHADER := preload("atmosphere_sky.gdshader")
 const STAR_CATALOG := "res://addons/cesium_godot/atmosphere/data/bsc5_stars.json"
 const STAR_MAP_SIZE := Vector2i(4096, 2048)
+## Floats in the parameter buffer (Params in atmosphere_lut_shaders.gd).
+const PARAMETER_FLOATS := 40
 ## Illuminance of a magnitude-0 star outside the atmosphere (lux).
 const V0_STAR_LUX := 2.54e-6
 ## Illuminance used as the exposure reference ("noon").
@@ -90,6 +94,25 @@ const TWILIGHT_LOG_LUX := [[-18.0, -3.3], [-15.0, -3.0], [-12.0, -2.1], [-10.0, 
 @export_range(0.0, 360.0) var wind_direction := 0.0
 ## Multiplies the precipitation particle counts (density / performance).
 @export_range(0.1, 2.0) var precipitation_particle_scale := 1.0
+## Meteorological visibility (m) in the haze below haze_top: the distance at which a large dark object can just be
+## seen (extinction = 3.912 / visibility). 0 = clear air (the aerosols of the parameters only, ~100+ km).
+@export_range(0.0, 100000.0, 10.0, "suffix:m") var visibility := 0.0
+## Top of the haze (m above the ellipsoid); above it the haze thins out over haze_fade.
+@export_range(0.0, 10000.0, 10.0, "suffix:m") var haze_top := 1500.0
+## Height over which the haze thins out above haze_top (m, e-folding).
+@export_range(10.0, 5000.0, 10.0, "suffix:m") var haze_fade := 300.0
+## Visibility in the fog layer (m; 0 = no fog). Below 1000 m it is fog; above, mist.
+@export_range(0.0, 10000.0, 1.0, "suffix:m") var fog_visibility := 0.0
+## Base and top of the fog layer (m above the ellipsoid). Ground fog: a base at or below the ground.
+@export_range(-500.0, 10000.0, 1.0, "suffix:m") var fog_base := 0.0
+@export_range(-500.0, 10000.0, 1.0, "suffix:m") var fog_top := 800.0
+
+## Luminance of the lit ground (cd/m2) that lights the fog and the clouds from below (city glow), set by NightLights.
+var ground_glow_luminance := 0.0
+## Clouds' transmittance of the sunlight at the camera (1 = clear), set by VolumetricClouds (exposure).
+var cloud_sun_transmittance := 1.0
+## Illuminance (lux) of artificial light around the camera, set by NightLights (exposure).
+var artificial_illuminance_lux := 0.0
 
 var bottom_radius_km := 6360.0
 var camera_radius_km := 6361.0
@@ -126,6 +149,7 @@ const _GROUND_T_SIZE := 64
 const _GROUND_T_MIN_MU := -0.3
 var _star_flux_scale := 1.0
 var _precipitation: Precipitation
+var _haze_key := Vector4.INF
 
 
 func _ready() -> void:
@@ -168,10 +192,10 @@ func transmittance_towards(direction: Vector3) -> Vector3:
 
 
 ## Transmittance of the light reaching the lit terrain (below the camera, at most
-## lit_surface_max_height_km up), for light colours and the exposure.
+## lit_surface_max_height_km up), for light colours and the exposure; in or under the fog, its diffuse transmission.
 func light_transmittance(direction: Vector3) -> Vector3:
 	var r := minf(camera_radius_km, bottom_radius_km + lit_surface_max_height_km)
-	return parameters.transmittance(r, direction.normalized().y, bottom_radius_km)
+	return parameters.transmittance(r, direction.normalized().y, bottom_radius_km) * fog_light_transmittance(camera_radius_km)
 
 
 ## Radius used for the LUTs: the sky-view LUT is only valid inside the atmosphere.
@@ -216,7 +240,40 @@ func get_precipitation() -> Precipitation:
 	return _precipitation
 
 
+## Extinction (1/km) of the haze for the visibility: what the clear air does not already give.
+func haze_extinction_km() -> float:
+	if visibility <= 0.0:
+		return 0.0
+	var air := parameters.extinction_clear(0.0)
+	return maxf(3.912 / (visibility / 1000.0) - air.y, 0.0)
+
+
+## Extinction (1/km) of the fog layer (0 = none).
+func fog_extinction_km() -> float:
+	if fog_visibility <= 0.0 or fog_top <= fog_base:
+		return 0.0
+	return 3.912 / (fog_visibility / 1000.0)
+
+
+## Transmittance through the fog layer of the light reaching a point at radius r_km along a direction with zenith
+## cosine mu: the direct beam is diffused rather than lost, so this is the diffuse transmission of the depth above
+## the point (two-stream, g = 0.85), which keeps the light (and the exposure) continuous in and under the fog.
+func fog_light_transmittance(r_km: float) -> float:
+	var ext := fog_extinction_km()
+	if ext <= 0.0:
+		return 1.0
+	var h := r_km - bottom_radius_km
+	var top := fog_top / 1000.0
+	if h >= top:
+		return 1.0
+	var depth := ext * (top - maxf(h, fog_base / 1000.0))
+	return 1.0 / (1.0 + 0.1125 * depth)
+
+
 func _update_weather() -> void:
+	parameters.haze = Vector4(haze_extinction_km(), haze_top / 1000.0, 1000.0 / maxf(haze_fade, 1.0), 0.9)
+	if _aerial_perspective != null:
+		_aerial_perspective.fog = fog_extinction_km() > 0.0
 	if _precipitation == null:
 		return
 	_precipitation.type = precipitation
@@ -238,6 +295,12 @@ func _process(delta: float) -> void:
 		_luts_dirty = true
 		_ground_t_table.clear()
 	camera_radius_km = bottom_radius_km + maxf(height_km, 0.002)
+	# The haze is in the transmittance and multiple-scattering LUTs
+	var haze_key := parameters.haze
+	if haze_key != _haze_key:
+		_haze_key = haze_key
+		_luts_dirty = true
+		_ground_t_table.clear()
 
 	var sun := celestial_lights.sun_direction
 	var moon := celestial_lights.moon_direction
@@ -256,6 +319,9 @@ func _process(delta: float) -> void:
 		RenderingServer.call_on_render_thread(_dispatch.bind(
 				_pack_parameters(sun.y), _pack_parameters(moon.y), _luts_dirty, do_sun, do_moon))
 		_luts_dirty = false
+	else:
+		# Fog, ground glow and skylight change without the LUTs
+		RenderingServer.call_on_render_thread(_update_parameters.bind(_pack_parameters(sun.y), _pack_parameters(moon.y)))
 
 	var luminance_scale := get_luminance_scale()
 	var m := _sky_material
@@ -300,6 +366,8 @@ func _set_medium_parameters(m: ShaderMaterial) -> void:
 	m.set_shader_parameter(&"ozone_center", p.ozone_center_km)
 	m.set_shader_parameter(&"ozone_half_width", p.ozone_half_width_km)
 	m.set_shader_parameter(&"ground_albedo", p.ground_albedo)
+	m.set_shader_parameter(&"haze", p.haze)
+	m.set_shader_parameter(&"overcast", clampf(1.0 - cloud_sun_transmittance, 0.0, 1.0))
 
 
 # ---------------------------------------------------------------- exposure
@@ -362,22 +430,25 @@ func _build_ground_t_table() -> void:
 		_ground_t_table[i] = 0.2126 * t.x + 0.7152 * t.y + 0.0722 * t.z
 
 
-## Horizontal illuminance (lux) at the camera from sun + sky, moon and the night sky.
+## Horizontal illuminance (lux) at the camera from sun + sky, moon, the night sky and artificial light.
 ## The sky part is measured from the rendered sky (sky-view LUTs), so the exposure matches
-## what is on screen; before the first measurement a clear-sky table is used.
+## what is on screen; before the first measurement a clear-sky table is used. The clouds' shadow at the camera
+## (cloud_sun_transmittance) dims the direct light and part of the skylight; the fog diffuses both.
 func local_illuminance() -> float:
 	var sun_el: float = celestial_lights.sun_azimuth_elevation.y
-	var lux := night_sky_illuminance_lux
+	var lux := night_sky_illuminance_lux + artificial_illuminance_lux
 	if _sky_irradiance_sun >= 0.0:
-		lux += sun_illuminance_lux * _sky_irradiance_sun
+		var cloud_t := clampf(cloud_sun_transmittance, 0.0, 1.0)
+		var sky := fog_light_transmittance(camera_radius_km) * lerpf(0.35, 1.0, cloud_t)
+		lux += sun_illuminance_lux * _sky_irradiance_sun * sky
 		if sun_el > 0.0:
-			var ts := light_transmittance(celestial_lights.sun_direction)
+			var ts := light_transmittance(celestial_lights.sun_direction) * cloud_t
 			lux += sun_illuminance_lux * (0.2126 * ts.x + 0.7152 * ts.y + 0.0722 * ts.z) * sin(deg_to_rad(sun_el))
 		var moon_el_m: float = celestial_lights.moon_azimuth_elevation.y
 		var moon_lux := sun_illuminance_lux * moon_illuminance_ratio
-		lux += moon_lux * maxf(_sky_irradiance_moon, 0.0)
+		lux += moon_lux * maxf(_sky_irradiance_moon, 0.0) * sky
 		if moon_el_m > 0.0:
-			var tm := light_transmittance(celestial_lights.moon_direction)
+			var tm := light_transmittance(celestial_lights.moon_direction) * cloud_t
 			lux += moon_lux * (0.2126 * tm.x + 0.7152 * tm.y + 0.0722 * tm.z) * sin(deg_to_rad(moon_el_m))
 		return lux
 	if sun_el >= 0.0:
@@ -467,6 +538,7 @@ func _setup_sky_material() -> void:
 
 func _pack_parameters(light_zenith_cos: float) -> PackedByteArray:
 	var p := parameters
+	var fog_ext := fog_extinction_km()
 	var values := PackedFloat32Array([
 		bottom_radius_km, bottom_radius_km + p.thickness_km, lut_camera_radius_km(), 0.0,
 		p.rayleigh_scattering.x, p.rayleigh_scattering.y, p.rayleigh_scattering.z, -1.0 / p.rayleigh_scale_height_km,
@@ -475,15 +547,25 @@ func _pack_parameters(light_zenith_cos: float) -> PackedByteArray:
 		p.ozone_half_width_km, light_zenith_cos, 0.0, 0.0,
 		p.ground_albedo.x, p.ground_albedo.y, p.ground_albedo.z, 0.0,
 		p.sun_color.x, p.sun_color.y, p.sun_color.z, 0.0,
+		p.haze.x, p.haze.y, p.haze.z, p.haze.w,
+		fog_ext, fog_base / 1000.0, fog_top / 1000.0, ground_glow_luminance / sun_illuminance_lux,
+		maxf(_sky_irradiance_sun, 0.0) if _sky_irradiance_sun >= 0.0 else 0.1, maxf(_sky_irradiance_moon, 0.0), 0.0, 0.0,
 	])
 	return values.to_byte_array()
+
+
+func _update_parameters(sun_params: PackedByteArray, moon_params: PackedByteArray) -> void:
+	if not _sun_params.is_valid():
+		return
+	_rd.buffer_update(_sun_params, 0, sun_params.size(), sun_params)
+	_rd.buffer_update(_moon_params, 0, moon_params.size(), moon_params)
 
 
 # ---------------------------------------------------------------- render thread
 
 func _create_gpu_resources() -> void:
-	_sun_params = _rd.storage_buffer_create(28 * 4, _pack_parameters(1.0))
-	_moon_params = _rd.storage_buffer_create(28 * 4, _pack_parameters(-1.0))
+	_sun_params = _rd.storage_buffer_create(PARAMETER_FLOATS * 4, _pack_parameters(1.0))
+	_moon_params = _rd.storage_buffer_create(PARAMETER_FLOATS * 4, _pack_parameters(-1.0))
 	var sampler_state := RDSamplerState.new()
 	sampler_state.mag_filter = RenderingDevice.SAMPLER_FILTER_LINEAR
 	sampler_state.min_filter = RenderingDevice.SAMPLER_FILTER_LINEAR

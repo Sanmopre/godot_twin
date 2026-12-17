@@ -47,6 +47,8 @@ uniform vec3 ozone_absorption = vec3(0.65e-3, 1.881e-3, 0.085e-3);
 uniform float ozone_center = 25.0;
 uniform float ozone_half_width = 15.0;
 uniform vec3 ground_albedo = vec3(0.3);
+uniform vec4 haze = vec4(0.0);
+uniform float overcast = 0.0; // cloud cover over the camera (0..1): greys the ambient light // x extinction (1/km) below y (km), z 1 / scale height above it, w albedo
 // Blend from the LUT to the ray march between these heights below the top (km)
 uniform float space_blend_start = 10.0;
 uniform float space_blend_end = 2.0;
@@ -173,10 +175,11 @@ vec3 march_light(vec3 o, vec3 d, vec3 light, out vec3 throughput) {
 		float dr = exp(rayleigh_exp * h);
 		float dm = exp(mie_exp * h);
 		float doz = max(0.0, 1.0 - abs(h - ozone_center) / ozone_half_width);
+		float hz = haze.x * exp(-max(h - haze.y, 0.0) * haze.z);
 		vec3 rs = rayleigh_scattering * dr;
-		float ms = mie_scattering * dm;
+		float ms = mie_scattering * dm + hz * haze.w;
 		vec3 scat = rs + vec3(ms);
-		vec3 ext = max(scat + vec3(mie_absorption * dm) + ozone_absorption * doz, vec3(1e-9));
+		vec3 ext = max(scat + vec3(mie_absorption * dm + hz * (1.0 - haze.w)) + ozone_absorption * doz, vec3(1e-9));
 		float mu_s = dot(light, P / pr);
 		float shadow = ray_sphere(P, light, bottom_radius) >= 0.0 ? 0.0 : 1.0;
 		vec3 S = shadow * textureLod(transmittance_lut, transmittance_uv(pr, mu_s), 0.0).rgb * (rs * pr_ + vec3(ms * pm_))
@@ -269,6 +272,12 @@ void sky() {
 		vec4 star = textureLod(star_map, star_uv, 0.0);
 		// Brightness is stored as rgb * a^4 (8-bit friendly)
 		color += t * star.rgb * pow(star.a, 4.0) * star_intensity;
+	}
+	if (AT_CUBEMAP_PASS && overcast > 0.0) {
+		// Ambient light and reflections under clouds: the sky's light, greyed by the cover (the clouds are drawn
+		// by a compositor effect, not in the sky)
+		float lum = dot(color, vec3(0.2126, 0.7152, 0.0722));
+		color = mix(color, vec3(lum), overcast);
 	}
 	COLOR = color * luminance_scale;
 }

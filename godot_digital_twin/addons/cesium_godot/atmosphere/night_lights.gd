@@ -1,0 +1,517 @@
+class_name NightLights
+extends Node
+## Night lighting of a tileset, from what its tiles already carry:
+##
+## - Street lamps: instanced models (EXT_mesh_gpu_instancing) at least min_lamp_height tall whose materials are
+##   lamp_surfaces (meta surface_material) and not already emissive (the tileset's own lights, e.g. airport lights,
+##   have meta emissive_strength) get a glowing lamp (the smallest surface at the top of the model), a glow sprite
+##   that keeps a few pixels wide and fades with distance, and the nearest lamp_lights of them a real light
+##   (SpotLight3D) that lights the street below.
+## - Lit windows: textured materials of window_surfaces (plaster, stone, brick facades) get an additive pass
+##   (next_pass) that lights the glass of their texture (dark, bluish texels: facades without windows have none),
+##   a random share of windows lit by the local time of day.
+## - The city's glow: the lamps around the camera light the fog and the clouds from below
+##   (Atmosphere.ground_glow_luminance) and count in the exposure (Atmosphere.artificial_illuminance_lux).
+##
+## Everything is in physical units times the Atmosphere's exposure (cd/m2 for surfaces, cd for lamps), so lamps and
+## windows are invisible by day and keep their brightness relative to the moonlit scene at night. Lamps switch on
+## as the sun goes below lights_on_elevation.
+
+const SPRITE_SHADER := preload("night_light_sprite.gdshader")
+const WINDOW_SHADER := preload("night_windows.gdshader")
+
+@export var atmosphere: Atmosphere
+## The tileset whose tiles are lit (a Cesium3DTileset); empty: every tile under the scene.
+@export var tileset: Node3D
+@export var clock: CelestialClock
+## Lamps and windows on or off.
+@export var enabled := true
+## Lamps switch on when the sun is below this elevation (degrees), fully a few degrees lower.
+@export_range(-12.0, 10.0) var lights_on_elevation := 2.0
+
+@export_group("Street lamps")
+## Surface materials (meta surface_material) of a lamp model: the instanced models made of them are lamps.
+@export var lamp_surfaces := PackedStringArray(["light"])
+## Shortest model that is a street lamp (m): lower lamp models (bollards, crosses) are left dark.
+@export var min_lamp_height := 2.5
+## The light is this far below the top of the lamp model (m).
+@export var lamp_drop := 0.45
+## Luminous intensity of a lamp downwards (cd).
+@export var lamp_intensity := 2500.0
+## Luminance of the lit lamp (cd/m2).
+@export var lamp_luminance := 30000.0
+@export var lamp_color := Color(1.0, 0.78, 0.52)
+## Real lights at the lamps nearest the camera (each lights the street around it).
+@export_range(0, 256) var lamp_lights := 48
+## Reach of each lamp's light (m) and its cone (degrees from the vertical).
+@export var lamp_light_range := 40.0
+@export_range(10.0, 89.0) var lamp_light_angle := 70.0
+## Brightest a white street under a lamp is drawn (display units, 1 = white; 4 m below the light): the night's
+## exposure is raised to keep the scene readable, and would turn the pools of light into glare.
+@export var lamp_pool_max_display := 0.8
+## Brightest the lamp's head and its glow are drawn (display units, 1 = white): their physical luminance is
+## thousands of times the moonlit scene's, which would only glare.
+@export var lamp_max_display := 4.0
+## Glow sprite: size (m), and the distances where it starts and ends fading out (m).
+@export var sprite_size := 0.9
+@export var sprite_fade := Vector2(3000.0, 9000.0)
+
+@export_group("Windows")
+## Surface materials (meta surface_material) of facades that may have windows (textured ones only).
+@export var window_surfaces := PackedStringArray(["plaster", "stone", "brick"])
+## Windows per texture repeat (across, up), for the random choice of the lit ones.
+@export var window_grid := Vector2(2.0, 2.0)
+## Luminance of a lit window (cd/m2) and its colour.
+@export var window_luminance := 3.0
+## Brightest a lit window is drawn (display units, 1 = white): the night's exposure is raised to keep the scene
+## readable, which would blow lit windows out into glare.
+@export var window_max_display := 0.7
+@export var window_color := Color(1.0, 0.68, 0.32)
+## Share of windows lit at each local hour (0 = midnight), interpolated.
+@export var window_lit_by_hour := PackedFloat32Array([0.30, 0.22, 0.15, 0.10, 0.08, 0.10, 0.25, 0.35, 0.25, 0.15,
+		0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.15, 0.25, 0.45, 0.60, 0.65, 0.62, 0.52, 0.40])
+
+@export_group("City glow")
+## Reflectance of the lit ground (for the glow on the fog and clouds).
+@export_range(0.0, 1.0) var ground_albedo := 0.15
+## Luminous flux of a lamp (lm), for the average illuminance of the lit ground.
+@export var lamp_flux := 8000.0
+## Share of the lamps' average illuminance counted in the exposure: small, so the night stays readable (the
+## street under the nearest lamps is lit by real lights, the rest of the scene only by the moon and the sky).
+@export_range(0.0, 1.0) var exposure_weight := 0.1
+
+## Lamps known (in loaded tiles), real lights placed, lit windows' share now: for tests and the debug panel.
+var lamp_count := 0
+var lights_placed := 0
+var lit_fraction := 0.0
+var night := 0.0
+
+# Lamp batches: MultiMeshInstance3D instance id -> {node, positions (local, the lights), sprite}
+var _batches := {}
+# Facade materials with windows: StandardMaterial3D instance id -> [material, window ShaderMaterial]
+var _facades := {}
+var _sprite_material: ShaderMaterial
+var _lamp_lit_materials := {} # instance id -> StandardMaterial3D (the lamp's light material)
+var _lights: Array[SpotLight3D] = []
+var _light_root: Node3D
+var _next_update := 0.0
+var _windows_attached := false
+
+
+func _ready() -> void:
+	add_to_group(&"night_lights")
+	process_priority = 115 # after Atmosphere (110): its exposure
+	if atmosphere == null:
+		atmosphere = get_tree().get_first_node_in_group(&"atmosphere") as Atmosphere
+	if clock == null:
+		clock = get_tree().get_first_node_in_group(&"celestial_clock") as CelestialClock
+	_sprite_material = ShaderMaterial.new()
+	_sprite_material.shader = SPRITE_SHADER
+	_light_root = Node3D.new()
+	_light_root.name = "LampLights"
+	_light_root.top_level = true
+	add_child(_light_root)
+	get_tree().node_added.connect(_on_node_added)
+	_scan.call_deferred()
+
+
+func _exit_tree() -> void:
+	if get_tree().node_added.is_connected(_on_node_added):
+		get_tree().node_added.disconnect(_on_node_added)
+	_detach_windows()
+
+
+func _scan() -> void:
+	var root: Node = tileset if tileset != null else get_tree().current_scene
+	if root == null:
+		return
+	for n in root.find_children("*", "GeometryInstance3D", true, false):
+		_on_node_added(n)
+
+
+func _on_node_added(node: Node) -> void:
+	if not (node is MeshInstance3D or node is MultiMeshInstance3D):
+		return
+	if tileset != null and not tileset.is_ancestor_of(node):
+		return
+	if node is MultiMeshInstance3D:
+		_add_lamp_batch.call_deferred(node)
+	else:
+		_add_facades.call_deferred(node)
+
+
+# --- Street lamps -------------------------------------------------------------------------
+
+# Lamp models already looked at: Mesh instance id -> [light height, the lamp's light material] or [] (not a lamp)
+var _lamp_models := {}
+
+
+## Whether `mesh` is a street lamp model: [height of its light, its light material] or [].
+func _lamp_model(mesh: Mesh) -> Array:
+	var id := mesh.get_instance_id()
+	if _lamp_models.has(id):
+		return _lamp_models[id]
+	var result := []
+	var box := mesh.get_aabb()
+	var ok := box.end.y >= min_lamp_height and mesh.get_surface_count() > 0
+	var best: Material = null
+	var best_volume := INF
+	for s in mesh.get_surface_count():
+		var m := mesh.surface_get_material(s)
+		if m == null or m.has_meta(&"emissive_strength") or not str(m.get_meta(&"surface_material", "")) in lamp_surfaces:
+			ok = false
+			break
+		# The lamp's light: the smallest surface in the top quarter of the model
+		var arrays := mesh.surface_get_arrays(s)
+		var v: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+		if v.is_empty():
+			continue
+		var sb := AABB(v[0], Vector3.ZERO)
+		for p in v:
+			sb = sb.expand(p)
+		var volume := maxf(sb.size.x, 0.01) * maxf(sb.size.y, 0.01) * maxf(sb.size.z, 0.01)
+		if sb.get_center().y > box.position.y + box.size.y * 0.75 and volume < best_volume:
+			best_volume = volume
+			best = m
+	if ok:
+		result = [box.end.y - lamp_drop, best]
+		# Transparent parts (the lantern's glass) get a depth pre-pass: otherwise they write no depth, and the
+		# clouds' composite (after the transparent pass) paints a cloud far behind over them
+		for s in mesh.get_surface_count():
+			var sm := mesh.surface_get_material(s) as BaseMaterial3D
+			if sm != null and sm.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA:
+				sm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_DEPTH_PRE_PASS
+	_lamp_models[id] = result
+	return result
+
+
+func _add_lamp_batch(mmi: MultiMeshInstance3D) -> void:
+	if not is_instance_valid(mmi) or not mmi.is_inside_tree() or _batches.has(mmi.get_instance_id()):
+		return
+	var mm := mmi.multimesh
+	if mm == null or mm.mesh == null or mm.instance_count == 0:
+		return
+	var model := _lamp_model(mm.mesh)
+	if model.is_empty():
+		return
+	var lamp_height: float = model[0]
+	if model[1] is StandardMaterial3D:
+		_lamp_lit_materials[model[1].get_instance_id()] = model[1]
+	var positions := PackedVector3Array()
+	positions.resize(mm.instance_count)
+	var lights: Array[Transform3D] = []
+	for i in mm.instance_count:
+		var xf := mm.get_instance_transform(i)
+		positions[i] = xf * Vector3(0.0, lamp_height, 0.0)
+		# The light at the lamp's head, shining down the lamp's own axis (-Z of a SpotLight3D along -up)
+		var up := xf.basis.y.normalized()
+		var side := xf.basis.x.normalized()
+		lights.append(Transform3D(Basis.looking_at(-up, side), positions[i]))
+	# Glow sprites: the same instances, a camera-facing quad at each lamp's light
+	var sprites := MultiMeshInstance3D.new()
+	sprites.name = "LampSprites"
+	var smm := MultiMesh.new()
+	smm.transform_format = MultiMesh.TRANSFORM_3D
+	var quad := QuadMesh.new()
+	quad.size = Vector2(1.0, 1.0)
+	smm.mesh = quad
+	smm.instance_count = mm.instance_count
+	for i in mm.instance_count:
+		smm.set_instance_transform(i, Transform3D(Basis.IDENTITY, positions[i]))
+	smm.custom_aabb = mm.get_aabb().grow(sprite_size * 50.0)
+	sprites.multimesh = smm
+	sprites.material_override = _sprite_material
+	sprites.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mmi.add_child(sprites)
+	_batches[mmi.get_instance_id()] = {"node": mmi, "positions": positions, "lights": lights}
+	lamp_count += mm.instance_count
+	mmi.tree_exiting.connect(_remove_lamp_batch.bind(mmi.get_instance_id()), CONNECT_ONE_SHOT)
+
+
+func _remove_lamp_batch(id: int) -> void:
+	var b: Dictionary = _batches.get(id, {})
+	if not b.is_empty():
+		lamp_count -= (b.positions as PackedVector3Array).size()
+		_batches.erase(id)
+
+
+## The lamps' world positions within `radius` of `point`, nearest first (at most `limit`).
+func _lamps_near(point: Vector3, radius: float, limit: int) -> Array:
+	var found := []
+	var r2 := radius * radius
+	for id in _batches:
+		var b: Dictionary = _batches[id]
+		var node: MultiMeshInstance3D = b.node
+		# Tiles going out of view leave the tree without being freed
+		if not is_instance_valid(node) or not node.is_inside_tree() or not node.is_visible_in_tree():
+			continue
+		var xf := node.global_transform
+		var box := xf * node.multimesh.get_aabb()
+		if box.grow(radius).has_point(point) == false:
+			continue
+		var positions: PackedVector3Array = b.positions
+		for i in positions.size():
+			var p := xf * positions[i]
+			var d2 := p.distance_squared_to(point)
+			if d2 < r2:
+				found.append([d2, p, node, b.lights[i]])
+	found.sort_custom(func(a, b): return a[0] < b[0])
+	if found.size() > limit:
+		found.resize(limit)
+	return found
+
+
+func _update_lights(camera: Vector3, exposure: float) -> void:
+	var wanted := lamp_lights if night > 0.0 and enabled else 0
+	while _lights.size() < wanted:
+		var light := SpotLight3D.new()
+		light.shadow_enabled = false
+		light.light_specular = 0.3
+		_light_root.add_child(light)
+		_lights.append(light)
+	var near := _lamps_near(camera, maxf(lamp_light_range * 25.0, 1000.0), wanted) if wanted > 0 else []
+	lights_placed = near.size()
+	# Lamps that keep their light keep the same one (no light jumps between lamps)
+	var keep := {}
+	for i in near.size():
+		keep[_lamp_key(near[i][2], near[i][3])] = i
+	var taken := {}
+	var free_lights: Array[int] = []
+	for j in _lights.size():
+		var key: String = _light_lamps[j][2] if j < _light_lamps.size() and not _light_lamps[j].is_empty() else ""
+		if key != "" and keep.has(key) and not taken.has(key):
+			taken[key] = j
+		else:
+			free_lights.append(j)
+	_light_lamps.resize(_lights.size())
+	for i in near.size():
+		var key := _lamp_key(near[i][2], near[i][3])
+		if not taken.has(key) and not free_lights.is_empty():
+			var j: int = free_lights.pop_front()
+			taken[key] = j
+			_light_lamps[j] = [near[i][2], near[i][3], key]
+	for j in free_lights:
+		_light_lamps[j] = []
+	_place_lights()
+	for j in _lights.size():
+		var light := _lights[j]
+		light.spot_range = lamp_light_range
+		light.spot_angle = lamp_light_angle
+		light.spot_attenuation = 2.0 # inverse square
+		light.spot_angle_attenuation = 0.6
+		light.light_color = lamp_color
+		# Energy: the illuminance at 1 m in display units
+		light.light_energy = _lamp_light_energy(exposure)
+
+
+## Light energy (display units at 1 m) of a lamp's light: lamp_intensity, pre-exposed, at most
+## lamp_pool_max_display on a white street 4 m below.
+func _lamp_light_energy(exposure: float) -> float:
+	return minf(lamp_intensity * exposure, lamp_pool_max_display * 16.0) * night
+
+
+# Lamp of each light: [MultiMeshInstance3D, local Transform3D, key] or [] (unused)
+var _light_lamps: Array = []
+
+
+static func _lamp_key(node: Node, local: Transform3D) -> String:
+	return "%d:%s" % [node.get_instance_id(), local.origin]
+
+
+## Every frame: each light at its lamp, which moves with its tile (the floating origin shifts the world under the
+## camera every frame).
+func _place_lights() -> void:
+	for j in _lights.size():
+		var light := _lights[j]
+		var lamp: Array = _light_lamps[j] if j < _light_lamps.size() else []
+		if lamp.is_empty() or not is_instance_valid(lamp[0]) or not (lamp[0] as Node3D).is_inside_tree() \
+				or not (lamp[0] as Node3D).is_visible_in_tree():
+			light.visible = false
+			continue
+		light.global_transform = (lamp[0] as Node3D).global_transform * (lamp[1] as Transform3D)
+		light.visible = true
+
+
+# --- Windows ------------------------------------------------------------------------------
+
+func _is_window_material(m: Material) -> bool:
+	if not (m is StandardMaterial3D) or (m as StandardMaterial3D).albedo_texture == null:
+		return false
+	return str(m.get_meta(&"surface_material", "")) in window_surfaces
+
+
+func _add_facades(mi: MeshInstance3D) -> void:
+	if not is_instance_valid(mi) or mi.mesh == null:
+		return
+	for s in mi.mesh.get_surface_count():
+		var m := mi.get_active_material(s)
+		if m == null or _facades.has(m.get_instance_id()) or not _is_window_material(m):
+			continue
+		var standard := m as StandardMaterial3D
+		var mask: Array = _glass_mask(standard.albedo_texture)
+		var glass: float = mask[1]
+		if glass < 0.01:
+			_facades[m.get_instance_id()] = [standard, null] # no windows in its texture
+			continue
+		var windows := ShaderMaterial.new()
+		windows.shader = WINDOW_SHADER
+		windows.set_shader_parameter(&"glass_mask", mask[0])
+		windows.set_shader_parameter(&"uv_scale", Vector2(standard.uv1_scale.x, standard.uv1_scale.y))
+		windows.set_shader_parameter(&"uv_offset", Vector2(standard.uv1_offset.x, standard.uv1_offset.y))
+		windows.set_shader_parameter(&"grid", window_grid)
+		windows.set_shader_parameter(&"glass_fraction", glass)
+		windows.render_priority = 1
+		_facades[m.get_instance_id()] = [standard, windows]
+		if _windows_attached:
+			standard.next_pass = windows
+
+
+const MASK_SIZE := 128
+# Glass mask of each facade texture: Texture2D instance id -> [ImageTexture or null, glass share]
+var _glass_masks := {}
+
+
+## The glass of `texture` (window panes: dark, bluish texels) as a smooth MASK_SIZE mask with mipmaps, and its share
+## of the texture. The texture is box-filtered down first (halvings), so curtains and reflections painted on the glass
+## average out instead of speckling.
+func _glass_mask(texture: Texture2D) -> Array:
+	var id := texture.get_instance_id()
+	if _glass_masks.has(id):
+		return _glass_masks[id]
+	var result: Array = [null, 0.0]
+	var image := texture.get_image()
+	if image != null and not image.is_empty():
+		image = image.duplicate()
+		if image.is_compressed():
+			image.decompress()
+		image.clear_mipmaps()
+		image.convert(Image.FORMAT_RGBA8)
+		while image.get_width() > MASK_SIZE * 2 or image.get_height() > MASK_SIZE * 2:
+			image.resize(maxi(image.get_width() / 2, MASK_SIZE), maxi(image.get_height() / 2, MASK_SIZE), Image.INTERPOLATE_BILINEAR)
+		image.resize(MASK_SIZE, MASK_SIZE, Image.INTERPOLATE_BILINEAR)
+		var mask := Image.create(MASK_SIZE, MASK_SIZE, false, Image.FORMAT_L8)
+		var total := 0.0
+		for y in MASK_SIZE:
+			for x in MASK_SIZE:
+				var c := image.get_pixel(x, y).srgb_to_linear()
+				var luma := 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+				var g := smoothstep(0.30, 0.14, luma) * smoothstep(-0.03, 0.04, c.b - c.r)
+				mask.set_pixel(x, y, Color(g, g, g))
+				total += g
+		result[1] = total / (MASK_SIZE * MASK_SIZE)
+		if result[1] >= 0.01:
+			mask.generate_mipmaps()
+			result[0] = ImageTexture.create_from_image(mask)
+	_glass_masks[id] = result
+	return result
+
+
+func _attach_windows() -> void:
+	for id in _facades:
+		var pair: Array = _facades[id]
+		if is_instance_valid(pair[0]):
+			if pair[1] != null:
+				(pair[0] as StandardMaterial3D).next_pass = pair[1]
+	_windows_attached = true
+
+
+func _detach_windows() -> void:
+	for id in _facades:
+		var pair: Array = _facades[id]
+		if pair[1] != null and is_instance_valid(pair[0]) and (pair[0] as StandardMaterial3D).next_pass == pair[1]:
+			(pair[0] as StandardMaterial3D).next_pass = null
+	_windows_attached = false
+
+
+## Share of windows lit at the local (mean solar) time.
+func window_share() -> float:
+	if window_lit_by_hour.is_empty():
+		return 0.0
+	var hours := 12.0
+	if clock != null and atmosphere != null and atmosphere.celestial_lights != null:
+		var jd := clock.get_julian_date()
+		var lon: float = atmosphere.celestial_lights.georeference.longitude if atmosphere.celestial_lights.georeference != null else 0.0
+		hours = fposmod((jd - floor(jd) - 0.5) * 24.0 + lon / 15.0, 24.0)
+	var n := window_lit_by_hour.size()
+	var x := hours / 24.0 * n
+	var i := int(floor(x)) % n
+	return lerpf(window_lit_by_hour[i], window_lit_by_hour[(i + 1) % n], x - floor(x))
+
+
+# --- Per frame ----------------------------------------------------------------------------
+
+func _process(_delta: float) -> void:
+	if atmosphere == null or atmosphere.celestial_lights == null:
+		return
+	var sun_el: float = atmosphere.celestial_lights.sun_azimuth_elevation.y
+	night = smoothstep(lights_on_elevation, lights_on_elevation - 4.0, sun_el) if enabled else 0.0
+	var exposure := atmosphere.exposure
+	var cam := get_viewport().get_camera_3d()
+	var cam_pos := cam.global_position if cam != null else Vector3.ZERO
+	# Haze and fog between the camera and the lights (they are drawn after the aerial perspective)
+	var extinction := atmosphere.haze_extinction_km() / 1000.0
+	if atmosphere.fog_light_transmittance(atmosphere.camera_radius_km) < 1.0:
+		extinction += atmosphere.fog_extinction_km() / 1000.0
+
+	# Lamps: their light material glows, the sprites, the real lights near the camera
+	for id in _lamp_lit_materials.keys():
+		var m: StandardMaterial3D = _lamp_lit_materials[id]
+		if not is_instance_valid(m):
+			_lamp_lit_materials.erase(id)
+			continue
+		m.emission_enabled = night > 0.0
+		m.emission = lamp_color
+		m.emission_energy_multiplier = minf(PI * lamp_luminance * exposure, lamp_max_display) * night
+	_sprite_material.set_shader_parameter(&"color", Vector3(lamp_color.r, lamp_color.g, lamp_color.b))
+	# A sprite of sprite_size stands for the lamp: its brightness at the core, at most lamp_max_display
+	_sprite_material.set_shader_parameter(&"energy", minf(PI * lamp_intensity / (sprite_size * sprite_size * 0.25) * exposure, lamp_max_display) * night)
+	_sprite_material.set_shader_parameter(&"size", sprite_size)
+	_sprite_material.set_shader_parameter(&"fade", sprite_fade)
+	_sprite_material.set_shader_parameter(&"extinction", extinction)
+	var now := Time.get_ticks_msec() * 0.001
+	if now >= _next_update:
+		_next_update = now + 0.25
+		_update_lights(cam_pos, exposure)
+		_update_glow(cam_pos)
+	else:
+		_place_lights()
+		for light in _lights:
+			if light.visible:
+				light.light_energy = _lamp_light_energy(exposure)
+
+	# Windows
+	lit_fraction = window_share()
+	var windows_on := night > 0.0 and enabled and window_luminance > 0.0
+	if windows_on != _windows_attached:
+		if windows_on:
+			_attach_windows()
+		else:
+			_detach_windows()
+	if windows_on:
+		var energy := minf(PI * window_luminance * exposure, window_max_display) * night
+		for id in _facades:
+			var w: ShaderMaterial = _facades[id][1]
+			if w == null:
+				continue
+			w.set_shader_parameter(&"energy", energy)
+			w.set_shader_parameter(&"lit_fraction", lit_fraction)
+			w.set_shader_parameter(&"color", Vector3(window_color.r, window_color.g, window_color.b))
+			w.set_shader_parameter(&"extinction", extinction)
+
+
+## Average illuminance of the lit ground around the camera, from the lamps within a radius that grows with the
+## camera's height above them: the fog's and clouds' glow from below, and the exposure.
+func _update_glow(camera: Vector3) -> void:
+	if night <= 0.0 or lamp_count == 0:
+		atmosphere.ground_glow_luminance = 0.0
+		atmosphere.artificial_illuminance_lux = 0.0
+		return
+	var nearest := _lamps_near(camera, 20000.0, 1)
+	var height := 50.0
+	if not nearest.is_empty():
+		height = maxf(camera.y - (nearest[0][1] as Vector3).y, 50.0)
+	var radius := clampf(height * 2.0, 300.0, 15000.0)
+	var lamps := _lamps_near(camera, radius, 100000).size()
+	var lux := lamps * lamp_flux * 0.6 / (PI * radius * radius)
+	atmosphere.artificial_illuminance_lux = lux * exposure_weight * night
+	atmosphere.ground_glow_luminance = lux * ground_albedo / PI * night

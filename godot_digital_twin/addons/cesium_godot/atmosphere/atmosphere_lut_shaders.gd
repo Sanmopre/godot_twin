@@ -24,6 +24,12 @@ layout(set = 0, binding = 0, std430) restrict readonly buffer Params {
 	vec4 misc;       // x ozone half width (km), y sun zenith cosine (sky view)
 	vec4 albedo;     // xyz ground albedo
 	vec4 sun_color;  // xyz
+	vec4 haze;       // x extinction below the haze top (1/km), y haze top (km above the bottom radius), z 1 / scale
+	                 // height of the haze above its top (1/km), w single-scattering albedo of the haze
+	vec4 fog;        // x extinction in the fog layer (1/km, 0 = no fog), y base, z top (km above the bottom radius),
+	                 // w luminance of the lit ground under the fog and clouds (city glow, per unit sun illuminance)
+	vec4 ambient;    // x horizontal irradiance of the sunlit sky, y of the moonlit sky (per unit illuminance of the
+	                 // light)
 } p;
 
 struct Medium {
@@ -39,10 +45,12 @@ Medium sample_medium(float r) {
 	float dm = exp(p.mie.w * h);
 	float doz = max(0.0, 1.0 - abs(h - p.ozone.w) / p.misc.x);
 	Medium m;
+	// Haze (visibility): uniform below its top, thinning out above it
+	float haze = p.haze.x * exp(-max(h - p.haze.y, 0.0) * p.haze.z);
 	m.rayleigh_scattering = p.rayleigh.xyz * dr;
-	m.mie_scattering = p.mie.x * dm;
+	m.mie_scattering = p.mie.x * dm + haze * p.haze.w;
 	m.scattering = m.rayleigh_scattering + vec3(m.mie_scattering);
-	m.extinction = m.scattering + vec3(p.mie.y * dm) + p.ozone.xyz * doz;
+	m.extinction = m.scattering + vec3(p.mie.y * dm + haze * (1.0 - p.haze.w)) + p.ozone.xyz * doz;
 	return m;
 }
 
@@ -206,6 +214,81 @@ void integrate_segment(vec3 o, vec3 d, float t_max, vec3 sun, vec4 moon, int ste
 		L += throughput * (S - S * sample_t) / max(m.extinction, vec3(1e-9));
 		throughput *= sample_t;
 	}
+}
+
+// --- Fog layer (p.fog): a shell of constant extinction between two heights ---------------------------------------
+// Part of the ray o + t d, t in [0, t_max] (km, planet centre at the origin) inside the fog: x first entry, y last
+// exit, z length inside (0 = the ray misses the fog).
+vec3 fog_span(vec3 o, vec3 d, float t_max) {
+	if (p.fog.x <= 0.0) {
+		return vec3(0.0);
+	}
+	float b = dot(o, d);
+	float oo = dot(o, o);
+	float rt = p.radii.x + p.fog.z;
+	float disc = b * b - (oo - rt * rt);
+	if (disc <= 0.0) {
+		return vec3(0.0);
+	}
+	float s = sqrt(disc);
+	float a0 = max(-b - s, 0.0);
+	float a1 = min(-b + s, t_max);
+	if (a1 <= a0) {
+		return vec3(0.0);
+	}
+	vec3 span = vec3(a0, a1, a1 - a0);
+	float rb = p.radii.x + p.fog.y;
+	float disc_base = b * b - (oo - rb * rb);
+	if (p.fog.y > 0.0 && disc_base > 0.0) {
+		// Minus the part below the base
+		float sb = sqrt(disc_base);
+		float c0 = max(-b - sb, a0);
+		float c1 = min(-b + sb, a1);
+		if (c1 > c0) {
+			span.z -= c1 - c0;
+			if (c0 <= a0) {
+				span.x = c1;
+			}
+			if (c1 >= a1) {
+				span.y = c0;
+			}
+		}
+	}
+	return span.z > 1e-6 ? span : vec3(0.0);
+}
+
+float henyey_greenstein_phase(float g, float c) {
+	return (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * c, 1e-4), 1.5));
+}
+
+// Light the fog scatters towards -d at P from one light (radiance per unit illuminance of that light): the light
+// and its skylight (sky_e, horizontal irradiance) entering at the top, diffused on the way down (two-stream
+// transmission of a conservative medium, g = 0.85), and the direct beam's forward glow near the top. cloud_t: the
+// clouds' transmittance of the light above P.
+vec3 fog_light(vec3 P, vec3 d, vec3 light, float sky_e, float cloud_t) {
+	float r = length(P);
+	vec3 up = P / r;
+	float mu = dot(light, up);
+	float rt = p.radii.x + p.fog.z;
+	float depth = max(rt - r, 0.0) * p.fog.x; // vertical optical depth to the top
+	float t_diffuse = 1.0 / (1.0 + 0.1125 * depth);
+	vec3 t_light = vec3(0.0);
+	if (ray_sphere(P, light, p.radii.x) < 0.0) {
+		t_light = transmittance_to_top(max(r, rt), mu) * cloud_t;
+	}
+	vec3 diffuse = (t_light * max(mu, 0.0) + vec3(sky_e * mix(0.35, 1.0, cloud_t))) * t_diffuse / PI;
+	vec3 glow = t_light * exp(-depth / max(mu, 0.05)) * henyey_greenstein_phase(0.8, dot(light, d));
+	return (diffuse + glow) * p.sun_color.xyz;
+}
+
+// Radiance of the fog seen along d at P (per unit sun illuminance): sun, moon (moon.w = moon / sun illuminance) and
+// the lit ground below.
+vec3 fog_radiance(vec3 P, vec3 d, vec3 sun, vec4 moon, float cloud_t) {
+	vec3 F = fog_light(P, d, sun, p.ambient.x, cloud_t) + vec3(p.fog.w);
+	if (moon.w > 0.0) {
+		F += moon.w * fog_light(P, d, moon.xyz, p.ambient.y, cloud_t);
+	}
+	return F;
 }
 """
 

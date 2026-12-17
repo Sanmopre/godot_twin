@@ -30,6 +30,10 @@ extends Resource
 ## Colour of sunlight outside the atmosphere (multiplied by the intensity set on the Atmosphere node).
 @export var sun_color := Vector3(1.0, 1.0, 1.0)
 
+## Haze set by the Atmosphere's visibility (not saved): x extinction below the top (1/km), y top (km), z 1 / scale
+## height above the top (1/km), w single-scattering albedo.
+var haze := Vector4.ZERO
+
 
 ## Densities at an altitude (km above the planet surface): x = Rayleigh, y = Mie, z = ozone.
 func densities(h_km: float) -> Vector3:
@@ -39,10 +43,15 @@ func densities(h_km: float) -> Vector3:
 		maxf(0.0, 1.0 - absf(h_km - ozone_center_km) / ozone_half_width_km))
 
 
-## Extinction coefficient (per km) at an altitude, per colour channel.
-func extinction(h_km: float) -> Vector3:
+## Extinction coefficient (per km) at an altitude, per colour channel, without the haze.
+func extinction_clear(h_km: float) -> Vector3:
 	var d := densities(h_km)
 	return rayleigh_scattering * d.x + Vector3.ONE * (mie_scattering + mie_absorption) * d.y + ozone_absorption * d.z
+
+
+## Extinction coefficient (per km) at an altitude, per colour channel.
+func extinction(h_km: float) -> Vector3:
+	return extinction_clear(h_km) + Vector3.ONE * haze.x * exp(-maxf(h_km - haze.y, 0.0) * haze.z)
 
 
 ## Transmittance from a point at radius r (km) towards a direction with zenith cosine mu

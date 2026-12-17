@@ -9,12 +9,18 @@ extends Node
 ## the layer is a spherical shell and the noise lives in Earth-fixed space (ECEF), so the
 ## clouds stay in place while the floating origin moves and drift with the wind in
 ## simulated time (CelestialClock).
+##
+## Layers: the Layer settings below are the main layer (cloud_type: cumulus by default); extra_layers add up to
+## two more volumetric layers (CloudLayer: cumulus, stratocumulus, stratus) and a cirrus sheet. Layers should not
+## overlap in height. Each layer samples the noise at its own offset, so layers do not repeat each other.
 
 @export var atmosphere: Atmosphere
 @export var georeference: CesiumGeoreference
 @export var clock: CelestialClock
 
 @export_group("Layer")
+## Type of the main layer (CloudLayer.Type: cumulus, stratocumulus, stratus; cirrus draws it as a sheet at the floor).
+@export var cloud_type := CloudLayer.Type.CUMULUS
 ## Height above the ellipsoid of the cloud base and top (m).
 @export var cloud_floor := 1500.0
 @export var cloud_ceiling := 6000.0
@@ -28,6 +34,14 @@ extends Node
 @export_range(0.25, 3.0) var sharpness := 1.0
 ## Wind at the clouds (m/s) towards east (x) and north (y), in simulated time.
 @export var wind := Vector2(8.0, 2.0)
+
+@export_group("More layers")
+## Layers above or below the main one: up to MAX_LAYERS volumetric layers in all and one cirrus sheet.
+@export var extra_layers: Array[CloudLayer] = []
+## Opacity of the densest part of a cirrus sheet.
+@export_range(0.0, 1.0) var cirrus_opacity := 0.55
+## Size of the cirrus streaks (m).
+@export var cirrus_scale := 40000.0
 
 @export_group("Shape")
 ## Sizes of the noise tiles (m), after SunshineClouds2's defaults scaled to a 4.5 km layer.
@@ -48,6 +62,13 @@ extends Node
 @export var shadow_ray_length := 4000.0
 @export_range(2, 32) var shadow_steps := 6
 
+@export_group("Shadows")
+## Cloud shadows on the ground, entities and fog (darkens the sunlit part of each surface; 0 = off, 1 = full).
+@export_range(0.0, 1.0) var shadow_strength := 0.9
+## Side of the square around the camera the shadows cover (m), and the shadow map's resolution (texels).
+@export var shadow_extent := 40000.0
+@export_range(128, 2048) var shadow_map_size := 512
+
 @export_group("Quality")
 ## Cloud buffer resolution: 1 full, 2 half, 4 quarter.
 @export_range(1, 4) var resolution_divider := 2
@@ -61,6 +82,21 @@ extends Node
 ## Temporal accumulation (0 = off, 0.9 = smooth but slower to react).
 @export_range(0.0, 0.95) var accumulation := 0.8
 
+## Volumetric layers drawn at most (the main layer included).
+const MAX_LAYERS := 3
+## Extinction of the densest cloud of each type (1/m), for extra layers (the main layer uses `extinction`).
+const TYPE_EXTINCTION := [0.04, 0.03, 0.02, 0.0]
+## Noise scales of each type relative to the Shape settings: large, medium, small, coverage map.
+const TYPE_SCALES := [Vector4(1.0, 1.0, 1.0, 1.0), Vector4(0.45, 0.6, 0.8, 0.6), Vector4(1.5, 1.0, 1.0, 0.8),
+		Vector4(1.0, 1.0, 1.0, 1.0)]
+
+## Floats of the parameters after the four camera matrices (CloudParams in cloud_shaders.gd).
+const LAYER_OFFSET := 44
+const LAYER_FLOATS := 24
+const TAIL_FLOATS := LAYER_OFFSET + MAX_LAYERS * LAYER_FLOATS
+
+const CloudShaders := preload("cloud_shaders.gd")
+
 var _effect: VolumetricCloudsEffect
 var _composite_effect: VolumetricCloudsEffect
 var _noise := {}            # name -> Texture
@@ -69,6 +105,18 @@ var _anchor_ecef := PackedFloat64Array()
 var _anchor_east := Vector3.ZERO  # ECEF unit vectors at the anchor
 var _anchor_north := Vector3.ZERO
 var _start_jd := 0.0
+# Cloud shadow map (render thread resources)
+var _rd: RenderingDevice
+var _shadow_map := RID()
+var _shadow_size := 0
+var _shadow_params := RID()
+var _shadow_shader := RID()
+var _shadow_pipeline := RID()
+var _shadow_repeat := RID()
+var _shadow_clamp := RID()
+var _shadow_failed := false
+var _shadow_frame := 0
+var _shadow_reading := false
 
 
 func _ready() -> void:
@@ -89,6 +137,8 @@ func _ready() -> void:
 
 
 func _exit_tree() -> void:
+	if _rd != null:
+		RenderingServer.call_on_render_thread(_free_shadow_resources)
 	if _effect != null:
 		_effect.active = false
 		if atmosphere != null and atmosphere.world_environment != null and atmosphere.world_environment.compositor != null:
@@ -221,32 +271,214 @@ func _process(_delta: float) -> void:
 		origin[0] - wind_ecef.x * seconds, origin[1] - wind_ecef.y * seconds, origin[2] - wind_ecef.z * seconds])
 	var from_anchor := Vector3(shifted[0] - _anchor_ecef[0], shifted[1] - _anchor_ecef[1], shifted[2] - _anchor_ecef[2])
 
+	var east_north := Vector2(from_anchor.dot(_anchor_east), from_anchor.dot(_anchor_north))
+	var layers := active_layers()
+	var cirrus: Dictionary = {}
+	var volumes: Array[Dictionary] = []
+	for l in layers:
+		if l.type == CloudLayer.Type.CIRRUS:
+			if cirrus.is_empty():
+				cirrus = l
+		elif volumes.size() < MAX_LAYERS:
+			volumes.append(l)
+
 	var tail := PackedFloat32Array()
-	tail.resize(56)
-	_put(tail, 0, _wrapped(shifted, large_scale), large_scale)
-	_put(tail, 4, _wrapped(shifted, medium_scale), medium_scale)
-	_put(tail, 8, _wrapped(shifted, small_scale), small_scale)
-	# 2D coverage map in the anchor's tangent plane (distortion negligible over a few 100 km)
-	var en := Vector3(fposmod(from_anchor.dot(_anchor_east), extra_large_scale),
-			fposmod(from_anchor.dot(_anchor_north), extra_large_scale), extra_large_scale)
-	_put(tail, 12, en, coverage)
-	_put(tail, 16, ecef_to_engine * _anchor_east, 0.0)
-	_put(tail, 20, ecef_to_engine * _anchor_north, 0.0)
+	tail.resize(TAIL_FLOATS)
+	_put(tail, 0, ecef_to_engine * _anchor_east, 0.0)
+	_put(tail, 4, ecef_to_engine * _anchor_north, 0.0)
 	var radius := atmosphere.bottom_radius_km * 1000.0
-	_put(tail, 24, Vector3(cloud_floor, maxf(cloud_ceiling, cloud_floor + 10.0), radius), georeference.altitude)
-	_put(tail, 28, Vector3(min_step, max_step, float(max_steps)), max_distance)
-	_put(tail, 32, Vector3(shadow_ray_length, float(shadow_steps), extinction), sharpness)
-	_put(tail, 36, Vector3(density, detail_power, anisotropy), powder)
+	_put(tail, 8, Vector3(radius, georeference.altitude, float(volumes.size())), 1.0 / maxf(step_growth_distance, 1.0))
+	_put(tail, 12, Vector3(min_step, max_step, float(max_steps)), max_distance)
+	_put(tail, 16, Vector3(shadow_ray_length, float(shadow_steps), anisotropy), powder)
 	var lights := atmosphere.celestial_lights
-	_put(tail, 40, lights.sun_direction, 0.0) # w: frame index, set by the effect
-	_put(tail, 44, lights.moon_direction, atmosphere.moon_illuminance_ratio)
-	_put(tail, 48, Vector3(atmosphere.get_luminance_scale(), 0.0, 1.0 / maxf(step_growth_distance, 1.0)), ambient_strength)
+	_put(tail, 20, lights.sun_direction, 0.0) # w: frame index, set by the effect
+	_put(tail, 24, lights.moon_direction, atmosphere.moon_illuminance_ratio)
+	var glow := atmosphere.ground_glow_luminance / atmosphere.sun_illuminance_lux
+	_put(tail, 28, Vector3(atmosphere.get_luminance_scale(), 0.0, glow), ambient_strength)
+	# 32..35: sizes, set by the effect
+	if not cirrus.is_empty():
+		var s := cirrus_scale
+		_put(tail, 36, Vector3(cirrus.base, cirrus.coverage, cirrus_opacity * minf(cirrus.density, 1.0)), s)
+		_put(tail, 40, Vector3(fposmod(east_north.x + 31337.0, s * 10.0), fposmod(east_north.y + 7331.0, s * 10.0), 0.0), 0.0)
+	for i in volumes.size():
+		var l: Dictionary = volumes[i]
+		var scales: Vector4 = TYPE_SCALES[l.type]
+		# Each layer samples the noise somewhere else
+		var shift := PackedFloat64Array([shifted[0] + i * 7919.0, shifted[1] + i * 15485.0, shifted[2] + i * 3571.0])
+		var at := LAYER_OFFSET + i * LAYER_FLOATS
+		_put(tail, at, Vector3(l.base, maxf(l.top, l.base + 10.0), l.coverage), l.density)
+		_put(tail, at + 4, Vector3(float(l.type), l.extinction, l.sharpness), detail_power)
+		var sl := large_scale * scales.x
+		var sm := medium_scale * scales.y
+		var ss := small_scale * scales.z
+		var sx := extra_large_scale * scales.w
+		_put(tail, at + 8, _wrapped(shift, sl), sl)
+		_put(tail, at + 12, _wrapped(shift, sm), sm)
+		_put(tail, at + 16, _wrapped(shift, ss), ss)
+		# 2D coverage map in the anchor's tangent plane (distortion negligible over a few 100 km)
+		_put(tail, at + 20, Vector3(fposmod(east_north.x + i * 52361.0, sx), fposmod(east_north.y + i * 18913.0, sx), sx), 0.0)
 	_effect.parameter_tail = tail
+	_update_shadows(tail, engine_to_ecef, volumes)
 	_effect.engine_to_ecef = engine_to_ecef
 	_effect.origin_ecef = origin
 	_effect.resolution_divider = resolution_divider
 	_effect.accumulation = accumulation
 	_effect.active = true
+
+
+# --- Cloud shadows ------------------------------------------------------------------------
+
+## Renders the shadow map for this frame (render thread) and hands it to the aerial perspective, which darkens the
+## sunlit part of every surface under a cloud.
+func _update_shadows(tail: PackedFloat32Array, engine_to_ecef: Basis, volumes: Array[Dictionary]) -> void:
+	var ap := atmosphere.get_aerial_perspective_effect()
+	var sun := atmosphere.celestial_lights.sun_direction
+	if ap == null:
+		return
+	if shadow_strength <= 0.0 or volumes.is_empty() or sun.y < 0.02 or _shadow_failed:
+		ap.cloud_shadow_strength = 0.0
+		atmosphere.cloud_sun_transmittance = 1.0
+		return
+	var lowest := INF
+	for l in volumes:
+		lowest = minf(lowest, l.base)
+	# The square on the plane of the lowest base, around the point the sun shines through onto the ground below the
+	# camera (ground taken at the ellipsoid)
+	var floor_y: float = lowest - georeference.altitude
+	var cam := get_viewport().get_camera_3d()
+	var cam_pos := cam.global_position if cam != null else Vector3.ZERO
+	var ground_y: float = -georeference.altitude
+	var centre := Vector3(cam_pos.x, floor_y, cam_pos.z) + Vector3(sun.x, 0.0, sun.z) * ((floor_y - ground_y) / sun.y)
+	var frame := Transform3D(Basis.IDENTITY, centre)
+	var size := shadow_map_size
+	var data := PackedFloat32Array()
+	VolumetricCloudsEffect._append_projection(data, Projection.IDENTITY)
+	VolumetricCloudsEffect._append_projection(data, Projection(frame))
+	VolumetricCloudsEffect._append_projection(data, Projection.IDENTITY)
+	VolumetricCloudsEffect._append_projection(data, Projection(Transform3D(engine_to_ecef, Vector3.ZERO)))
+	var shadow_tail := tail.duplicate()
+	shadow_tail[32] = float(size)
+	shadow_tail[33] = shadow_extent
+	data.append_array(shadow_tail)
+	var noise := [_effect.noise_large, _effect.noise_medium, _effect.noise_small, _effect.noise_xl, _effect.height_gradient]
+	_shadow_frame += 1
+	var read := _shadow_frame % 20 == 0 and not _shadow_reading
+	if read:
+		_shadow_reading = true
+		# The camera's texel: where the sun's ray through the camera crosses the plane (below the plane only)
+		var uv := Vector2(0.5, 0.5)
+		if cam_pos.y < floor_y:
+			var q := cam_pos + sun * ((floor_y - cam_pos.y) / sun.y)
+			uv = Vector2((q.x - centre.x) / shadow_extent + 0.5, (q.z - centre.z) / shadow_extent + 0.5)
+		RenderingServer.call_on_render_thread(_render_shadow.bind(data.to_byte_array(), noise, size, uv if cam_pos.y < floor_y else Vector2(-1, -1)))
+	else:
+		RenderingServer.call_on_render_thread(_render_shadow.bind(data.to_byte_array(), noise, size, Vector2(-2, -2)))
+	ap.cloud_shadow_map = _shadow_map
+	ap.cloud_shadow_sampler = _shadow_clamp
+	ap.cloud_shadow_frame = PackedFloat32Array([centre.x, centre.y, centre.z, shadow_extent,
+			1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+	ap.cloud_shadow_strength = shadow_strength if _shadow_map.is_valid() else 0.0
+
+
+func _render_shadow(params: PackedByteArray, noise: Array, size: int, read_uv: Vector2) -> void:
+	if _rd == null:
+		_rd = RenderingServer.get_rendering_device()
+	if _rd == null or _shadow_failed:
+		return
+	if not _shadow_pipeline.is_valid():
+		var source := RDShaderSource.new()
+		source.language = RenderingDevice.SHADER_LANGUAGE_GLSL
+		source.source_compute = CloudShaders.SHADOW
+		var spirv := _rd.shader_compile_spirv_from_source(source)
+		if spirv.compile_error_compute != "":
+			push_error("VolumetricClouds: shadow shader failed to compile:\n" + spirv.compile_error_compute)
+			_shadow_failed = true
+			return
+		_shadow_shader = _rd.shader_create_from_spirv(spirv, "clouds_shadow")
+		_shadow_pipeline = _rd.compute_pipeline_create(_shadow_shader)
+		_shadow_params = _rd.storage_buffer_create(VolumetricCloudsEffect.PARAMS_FLOATS * 4)
+		var s := RDSamplerState.new()
+		s.mag_filter = RenderingDevice.SAMPLER_FILTER_LINEAR
+		s.min_filter = RenderingDevice.SAMPLER_FILTER_LINEAR
+		s.repeat_u = RenderingDevice.SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE
+		s.repeat_v = RenderingDevice.SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE
+		_shadow_clamp = _rd.sampler_create(s)
+		s.repeat_u = RenderingDevice.SAMPLER_REPEAT_MODE_REPEAT
+		s.repeat_v = RenderingDevice.SAMPLER_REPEAT_MODE_REPEAT
+		s.repeat_w = RenderingDevice.SAMPLER_REPEAT_MODE_REPEAT
+		_shadow_repeat = _rd.sampler_create(s)
+	if not _shadow_map.is_valid() or _shadow_size != size:
+		if _shadow_map.is_valid():
+			_rd.free_rid(_shadow_map)
+		var f := RDTextureFormat.new()
+		f.width = size
+		f.height = size
+		f.format = RenderingDevice.DATA_FORMAT_R16_SFLOAT
+		f.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_STORAGE_BIT \
+				| RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
+		_shadow_map = _rd.texture_create(f, RDTextureView.new())
+		_shadow_size = size
+	_rd.buffer_update(_shadow_params, 0, params.size(), params)
+	var uniforms: Array[RDUniform] = [
+		VolumetricCloudsEffect._u(RenderingDevice.UNIFORM_TYPE_IMAGE, 1, [_shadow_map]),
+		VolumetricCloudsEffect._u(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, 5, [_shadow_params]),
+		VolumetricCloudsEffect._u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, [_shadow_repeat, noise[0]]),
+		VolumetricCloudsEffect._u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, [_shadow_repeat, noise[1]]),
+		VolumetricCloudsEffect._u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 8, [_shadow_repeat, noise[2]]),
+		VolumetricCloudsEffect._u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 9, [_shadow_repeat, noise[3]]),
+		VolumetricCloudsEffect._u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 10, [_shadow_clamp, noise[4]]),
+	]
+	var uniform_set := UniformSetCacheRD.get_cache(_shadow_shader, 0, uniforms)
+	var list := _rd.compute_list_begin()
+	_rd.compute_list_bind_compute_pipeline(list, _shadow_pipeline)
+	_rd.compute_list_bind_uniform_set(list, uniform_set, 0)
+	_rd.compute_list_dispatch(list, ceili(size / 8.0), ceili(size / 8.0), 1)
+	_rd.compute_list_end()
+	if read_uv.x > -1.5:
+		_rd.texture_get_data_async(_shadow_map, 0, _on_shadow_data.bind(size, read_uv))
+
+
+## The clouds' transmittance of the sunlight at the camera, for the exposure.
+func _on_shadow_data(data: PackedByteArray, size: int, uv: Vector2) -> void:
+	_shadow_reading = false
+	if uv.x < 0.0 or uv.y < 0.0 or uv.x >= 1.0 or uv.y >= 1.0 or data.size() < size * size * 2:
+		atmosphere.cloud_sun_transmittance = 1.0
+		return
+	# Average over ~5 km around the camera's texel: the light of the scene, so the exposure does not pump with
+	# every cloud shadow the camera crosses
+	var cx := int(uv.x * size)
+	var cy := int(uv.y * size)
+	var r := maxi(int(2500.0 / shadow_extent * size), 1)
+	var stride := maxi(r / 8, 1)
+	var total := 0.0
+	var n := 0
+	for y in range(maxi(cy - r, 0), mini(cy + r + 1, size), stride):
+		for x in range(maxi(cx - r, 0), mini(cx + r + 1, size), stride):
+			total += data.decode_half((y * size + x) * 2)
+			n += 1
+	atmosphere.cloud_sun_transmittance = clampf(total / maxf(n, 1), 0.0, 1.0)
+
+
+func _free_shadow_resources() -> void:
+	for rid in [_shadow_map, _shadow_params, _shadow_pipeline, _shadow_shader, _shadow_repeat, _shadow_clamp]:
+		if rid.is_valid():
+			_rd.free_rid(rid)
+	_shadow_map = RID()
+
+
+## The layers drawn, main layer first: dictionaries with type, base, top, coverage, density, extinction (1/m),
+## sharpness.
+func active_layers() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	if coverage > 0.0 and density > 0.0:
+		out.append({"type": cloud_type, "base": cloud_floor, "top": cloud_ceiling, "coverage": coverage,
+				"density": density, "extinction": extinction, "sharpness": sharpness})
+	for l in extra_layers:
+		if l == null or l.coverage <= 0.0 or l.density <= 0.0:
+			continue
+		out.append({"type": l.type, "base": l.base, "top": l.top, "coverage": l.coverage, "density": l.density,
+				"extinction": TYPE_EXTINCTION[l.type], "sharpness": sharpness})
+	return out
 
 
 func _set_anchor(origin: PackedFloat64Array) -> void:

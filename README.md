@@ -10,7 +10,9 @@ A Godot 4.7 GDExtension and addon for building digital twins of real places: str
 - **Multi-view.** Any number of `GeoViewCamera`s, each in its own viewport, at different places and angles, with symmetric or off-axis frustums (display channels). Tiles are selected for all of them together.
 - **Atmosphere.** Physically based sky, haze over distant terrain, sunsets, twilight and moonlit nights, with automatic exposure.
 - **Celestial clock.** Real sun and moon positions (including the moon phase) and ~9000 real stars for any date and time.
-- **Volumetric clouds.** A cloud layer lit by the sun, moon and sky, drifting with the wind.
+- **Volumetric clouds.** Up to three cloud layers (cumulus, stratocumulus, stratus; FEW to OVC) and a cirrus sheet, lit by the sun, moon and sky, drifting with the wind, casting shadows on the ground.
+- **Visibility and fog.** Meteorological visibility (haze) and a ground fog layer with base and top, in the sky, the aerial perspective and the clouds alike.
+- **Night lights.** Street lamps of the tiler's furniture layer glow and light the street near the camera, building windows light up by the local time of day, the city's light glows on the fog and clouds.
 - **Ocean.** FFT wind waves and whitecaps on the sea, waves breaking on the coast, sea state from the wind.
 - **Weather.** Rain, hail and snow particles around every camera, driven by the Atmosphere's Weather group.
 - **Airport lights.** Light materials glow (KHR_materials_emissive_strength) and each lamp gets a sprite that keeps
@@ -260,6 +262,12 @@ At runtime the `Atmosphere` node:
 | | `moon_scale` | 1 | Moon disk brightness multiplier |
 | Aerial perspective | `aerial_perspective_strength` | 1 | Haze over terrain: 0 = off, 1 = physical |
 | | `aerial_perspective_max_steps` | 16 | Haze ray-march quality |
+| Weather | `visibility` | 0 | Meteorological visibility (m) near the ground, from haze (Koschmieder, 3.912 / extinction); 0 = clear air |
+| | `haze_top`, `haze_fade` | 1500, 300 | Height (m) up to which the haze is uniform, and how fast it thins above |
+| | `fog_visibility` | 0 | Visibility (m) inside the fog layer; 0 = no fog |
+| | `fog_base`, `fog_top` | 0, 800 | Fog layer base and top (m above the ellipsoid) |
+
+The haze is part of the air (its LUTs are rebuilt when it changes): the sky, the sunlight and the aerial perspective all see it. The fog layer is a spherical shell drawn analytically in the aerial perspective pass, lit by the sun, moon and sky through it (diffuse transmission) and by the city's light from below (`ground_glow_luminance`, set by NightLights); inside it, the light and the exposure dim as under an overcast.
 
 The air itself (Rayleigh, Mie, ozone, ground albedo, thickness) is in the `AtmosphereParameters` resource.
 
@@ -278,7 +286,8 @@ Add a **VolumetricClouds** node next to the `Atmosphere` node and set its `atmos
 
 | Group | Export | Default | Meaning |
 |---|---|---|---|
-| Layer | `cloud_floor`, `cloud_ceiling` | 1500, 6000 | Cloud base and top, metres above the ellipsoid |
+| Layer | `cloud_type` | cumulus | The main layer's type: cumulus, stratocumulus, stratus |
+| | `cloud_floor`, `cloud_ceiling` | 1500, 6000 | Cloud base and top, metres above the ellipsoid |
 | | `coverage` | 0.82 | ~0.7 scattered, ~0.85 broken, 1 overcast |
 | | `density`, `extinction`, `sharpness` | 1, 0.04, 1 | Cloud density and edge softness |
 | | `wind` | (8, 2) | m/s towards east (x) and north (y) |
@@ -286,8 +295,31 @@ Add a **VolumetricClouds** node next to the `Atmosphere` node and set its `atmos
 | Quality | `resolution_divider` | 2 | Cloud buffer resolution: 1 full, 2 half, 4 quarter |
 | | `max_distance` | 150000 | Clouds further than this (m) are not drawn |
 | | `accumulation` | 0.8 | Temporal smoothing; 0 = off |
+| More layers | `extra_layers` | [] | `CloudLayer` resources: type, amount (FEW, SCT, BKN, OVC, which sets the coverage), base, top, density. Up to three volumetric layers in all, and one cirrus layer, drawn as a sheet at its base |
+| | `cirrus_opacity`, `cirrus_scale` | 0.55, 40000 | Cirrus sheet opacity and streak size (m) |
+| Shadows | `shadow_strength` | 0.9 | How much the clouds' shadow darkens the sunlit ground; 0 = off |
+| | `shadow_extent`, `shadow_map_size` | 40000, 512 | Side (m) and resolution of the shadow map, a square under the camera |
+
+```gdscript
+clouds.extra_layers = [
+	CloudLayer.make(CloudLayer.Type.STRATOCUMULUS, CloudLayer.Amount.BROKEN, 1200.0, 1700.0),
+	CloudLayer.make(CloudLayer.Type.CIRRUS, CloudLayer.Amount.SCATTERED, 9000.0, 9500.0),
+]
+```
+
+The cloud shadow map holds the sunlight's transmittance through every layer, for a square on the plane of the lowest cloud base; the aerial perspective pass darkens the sunlit share of each surface with it, and the clouds' shadow at the camera dims the exposure and greys the ambient light.
 
 After a camera jump, call `reset_history()` on the node to discard the temporal history.
+
+## Night lights
+
+`addons/cesium_godot/atmosphere/night_lights.gd`: add a **NightLights** node and set its `atmosphere`, `tileset` and `clock`. As the sun goes below `lights_on_elevation` (2°) it lights what the tiles already carry:
+
+- **Street lamps**: instanced models (EXT_mesh_gpu_instancing) at least `min_lamp_height` tall, made of `lamp_surfaces` (the tiler's `surface_material` `light`) and not already emissive. The lamp's head glows (`lamp_luminance`, cd/m²), each lamp gets a glow sprite that stays a few pixels wide and fades out at `sprite_fade` (m), and the `lamp_lights` lamps nearest the camera get a SpotLight3D (`lamp_intensity`, cd, inverse square) that lights the street below; each light follows its lamp's tile every frame (the floating origin moves the world under the camera). On screen the head and glow are at most `lamp_max_display` and a white street under a lamp at most `lamp_pool_max_display`, so the raised night exposure does not turn them into glare.
+- **Lit windows**: textured `window_surfaces` (plaster, stone, brick facades) get an additive pass that lights the glass of their texture (dark, bluish texels; plain facades have none). A share of windows lights up by the local solar time (`window_lit_by_hour`), chosen per window, wall and building; some are cooler (LED, TV). `window_luminance` (cd/m²), at most `window_max_display` on screen.
+- **City glow**: the lamps around the camera light the fog and the clouds from below (`Atmosphere.ground_glow_luminance`); `exposure_weight` of their light counts in the exposure, so the night stays readable.
+
+Everything is in physical units times the Atmosphere's exposure: invisible by day, in proportion to the moonlight at night.
 
 ## Ocean (sea and shore waves)
 

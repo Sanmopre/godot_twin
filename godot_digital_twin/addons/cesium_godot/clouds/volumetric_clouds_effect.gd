@@ -21,6 +21,8 @@ extends CompositorEffect
 ## view accumulates only its own frames.
 
 const CloudShaders := preload("cloud_shaders.gd")
+## Floats of CloudParams: four matrices and VolumetricClouds.TAIL_FLOATS, rounded up.
+const PARAMS_FLOATS := 192
 
 ## Fed by VolumetricClouds (main thread) every frame.
 ## Cloud parameters after the four camera matrices (see CloudParams in cloud_shaders.gd).
@@ -165,7 +167,7 @@ func _view_state(buffers: RenderSceneBuffersRD) -> ViewState:
 	var view: ViewState = _views.get(key)
 	if view == null:
 		view = ViewState.new()
-		view.params_buffer = _rd.storage_buffer_create(128 * 4)
+		view.params_buffer = _rd.storage_buffer_create(PARAMS_FLOATS * 4)
 		view.composite_buffer = _rd.storage_buffer_create(20 * 4)
 		_views[key] = view
 	view.last_used = _frame
@@ -285,12 +287,12 @@ func _render_callback(callback_type: int, render_data: RenderData) -> void:
 	_append_projection(params, Projection(Transform3D(engine_to_ecef, Vector3.ZERO)))
 	var tail := parameter_tail.duplicate()
 	# Patch the per-frame fields of the tail (see VolumetricClouds._pack_tail for the layout)
-	tail[43] = float(_frame)        # sun.w
-	tail[49] = history              # display.y
-	tail[52] = float(low.x)         # sizes
-	tail[53] = float(low.y)
-	tail[54] = float(full.x)
-	tail[55] = float(full.y)
+	tail[23] = float(_frame)        # sun.w
+	tail[29] = history              # display.y
+	tail[32] = float(low.x)         # sizes
+	tail[33] = float(low.y)
+	tail[34] = float(full.x)
+	tail[35] = float(full.y)
 	params.append_array(tail)
 	var bytes := params.to_byte_array()
 	_rd.buffer_update(state.params_buffer, 0, bytes.size(), bytes)
