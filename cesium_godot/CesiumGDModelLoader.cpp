@@ -366,9 +366,13 @@ TileMaterialData extract_material(const Model& model, const CesiumGltf::Material
 	result.castShadows = shadowIt != material.extras.end() && shadowIt->second.isBool() ? shadowIt->second.getBool() : !result.water;
 	auto lightIt = material.extras.find("light");
 	result.light = lightIt != material.extras.end() && lightIt->second.isBool() && lightIt->second.getBool();
-	auto surfaceIt = material.extras.find("spain_material");
-	if (surfaceIt != material.extras.end() && surfaceIt->second.isString()) {
-		result.surfaceMaterial = surfaceIt->second.getString();
+	// "surface_material"; tilesets written before the tiler's rename call it "spain_material"
+	for (const char* key : {"surface_material", "spain_material"}) {
+		auto surfaceIt = material.extras.find(key);
+		if (surfaceIt != material.extras.end() && surfaceIt->second.isString()) {
+			result.surfaceMaterial = surfaceIt->second.getString();
+			break;
+		}
 	}
 	auto classIt = material.extras.find("landcover_class_texture");
 	if (classIt != material.extras.end() && classIt->second.isNumber()) {
@@ -1153,7 +1157,7 @@ public:
 			}
 			// What the surface is made of, for sensor simulations (not used for drawing)
 			if (!materialData.surfaceMaterial.empty()) {
-				material->set_meta("spain_material", String::utf8(materialData.surfaceMaterial.c_str()));
+				material->set_meta("surface_material", String::utf8(materialData.surfaceMaterial.c_str()));
 			}
 			if (materialData.classImage >= 0 && materialData.classImage < static_cast<int32_t>(m_textures.size()) &&
 					m_textures[materialData.classImage].is_valid()) {

@@ -11,11 +11,11 @@ extends Node
 ##   `sea_state` (0..1, in the material) scales the shore waves.
 ## - A ShoreField child keeps the distance to the coast around the camera, for the shore waves.
 ##
-## Needs the Forward+ or Mobile renderer (compute shaders), a water layer whose UV is metres east/north (spain-tiler)
+## Needs the Forward+ or Mobile renderer (compute shaders), a water layer whose UV is metres east/north (tiler)
 ## and, for the shore waves, the tileset's ray data (`build_ray_data`) or physics meshes (`create_physics_meshes`).
 
 @export var tileset: Cesium3DTileset
-## A water tile is sea when its metadata `osm_id` is this (spain-tiler: sea bodies come from the OSM coastline).
+## A water tile is sea when its metadata `osm_id` is this (tiler: sea bodies come from the OSM coastline).
 @export var sea_osm_id := "coastline"
 @export var georeference: CesiumGeoreference
 ## Wind direction source (where it blows from) and extra wind: a stronger Atmosphere wind raises the sea.

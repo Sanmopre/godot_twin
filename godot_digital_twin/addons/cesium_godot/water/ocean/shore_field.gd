@@ -5,7 +5,7 @@ extends Node
 ## The coastline is found on the sea tiles themselves: an open edge of a sea mesh (an edge of only one triangle) is
 ## either the coast or a cut between two sea tiles (or the edge of the sea data). Edges open in two loaded sea tiles
 ## are cuts. The others are told apart by a ray down a little outside the edge: another sea tile there, or the
-## lowered sea floor (spain-fetch's SEA_FLOOR_M, ~5 m under the water) = a cut; land, or a river or lake over land
+## lowered sea floor (the fetcher's SEA_FLOOR_M (fetch_core), ~5 m under the water) = a cut; land, or a river or lake over land
 ## = coast. Where nothing is loaded (land out of view, a neighbouring sea tile not loaded yet) the edge is
 ## undecided and probed again every `retry_interval`, within the frame budget. Only
 ## coast edges are drawn (black lines on white) into a SubViewport covering `extent` metres around the camera, and

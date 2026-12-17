@@ -291,7 +291,7 @@ After a camera jump, call `reset_history()` on the node to discard the temporal 
 
 ## Ocean (sea and shore waves)
 
-`addons/cesium_godot/water/ocean/` draws the sea of a [spain-tiler](https://github.com/Sanmopre/spain_tileset_generator) water layer (sea bodies tagged `osm_id = "coastline"` in the tile metadata) with FFT ocean waves and shore waves; rivers and lakes keep the tileset's `water_material`. Needs the Forward+ or Mobile renderer.
+`addons/cesium_godot/water/ocean/` draws the sea of a [tiler](https://github.com/Sanmopre/spain_tileset_generator) water layer (sea bodies tagged `osm_id = "coastline"` in the tile metadata) with FFT ocean waves and shore waves; rivers and lakes keep the tileset's `water_material`. Needs the Forward+ or Mobile renderer.
 
 Add an **Ocean** node and set its `tileset`, `georeference` and (optionally) `atmosphere`. It:
 
@@ -311,7 +311,7 @@ camera's ECEF displacement, so the floating origin does not drag them. Visual on
 ## Airport lights
 
 Materials whose glTF `extras` carry `light` are light materials (e.g. the airport lights of a
-[spain-tiler](https://github.com/Sanmopre/spain_tileset_generator) tileset):
+[tiler](https://github.com/Sanmopre/spain_tileset_generator) tileset):
 
 - `KHR_materials_emissive_strength` is read into the emission energy;
 - `Cesium3DTileset.light_emission_scale` multiplies their emission, also for the lights already loaded (e.g. brighter

@@ -1,4 +1,4 @@
-// Builds a SUMO road network for the traffic area from a 3D Tiles tileset (spain-tiler layout): the centrelines of
+// Builds a SUMO road network for the traffic area from a 3D Tiles tileset (tiler layout): the centrelines of
 // the roads layer's ribbons (EXT_mesh_features / EXT_structural_metadata), clipped to the area, joined at shared
 // vertices, and the furniture layer's traffic signals. Writes SUMO plain XML and runs netconvert. See sumo.md.
 #pragma once

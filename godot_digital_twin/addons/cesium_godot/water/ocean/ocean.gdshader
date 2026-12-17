@@ -1,4 +1,4 @@
-// Sea surface for the tileset's sea tiles (spain-tiler water layer, bodies from the OSM coastline).
+// Sea surface for the tileset's sea tiles (tiler water layer, bodies from the OSM coastline).
 //
 // Waves: FFT cascades from fft/ (GodotOceanWaves by 2Retr0, MIT), sampled by the tile UV, which is
 // metres east/north of the water layer's origin (continuous across tiles, unaffected by the floating origin). The
