@@ -14,6 +14,8 @@ extends Node
 ##   20+ very rough). A stronger Atmosphere wind takes over; its direction (where it blows from) steers the waves.
 ##   `sea_state` (0..1, in the material) scales the shore waves.
 ## - A ShoreField child keeps the distance to the coast around the camera, for the shore waves.
+## - A WakeField child draws the wakes of ships (`add_wake`): foam at the bow and along the hull, the Kelvin arms, and
+##   the stern's turbulent wake, white then a smooth slick that lasts minutes, staying where the ship passed.
 ##
 ## Needs the Forward+ or Mobile renderer (compute shaders) and, for the shore waves and the wave mesh, the tileset's
 ## ray data (`build_ray_data`) or physics meshes (`create_physics_meshes`).
@@ -61,6 +63,10 @@ extends Node
 ## Shore waves and the coastline (the wave mesh needs it to know where the sea is).
 @export var shore_waves := true
 
+@export_group("Wakes")
+## Ships' wakes on the sea (`add_wake`).
+@export var wakes := true
+
 @export_group("Wave mesh")
 ## Waves move the sea surface near the camera (otherwise they only shade the flat tiles).
 @export var wave_mesh := true
@@ -76,6 +82,7 @@ extends Node
 var cascades: Array[WaveCascadeParameters] = []
 var generator: WaveGenerator
 var shore: ShoreField
+var wake: WakeField
 
 var _displacements := Texture2DArrayRD.new()
 var _normals := Texture2DArrayRD.new()
@@ -124,6 +131,12 @@ func _ready() -> void:
 		shore.tileset = tileset
 		shore.material = material
 		add_child(shore)
+	if wakes:
+		wake = WakeField.new()
+		wake.name = "WakeField"
+		wake.georeference = georeference
+		wake.material = material
+		add_child(wake)
 	if tileset:
 		for tile in tileset.get_children():
 			_check_tile(tile)
@@ -158,6 +171,24 @@ func get_sea_tiles() -> Array[MeshInstance3D]:
 		if is_instance_valid(t):
 			out.append(t)
 	return out
+
+
+## Starts the wake of a ship: `source` is the ship (its -Z forward, its position on the waterline), `length` and
+## `beam` its waterline size (m). Returns the wake's id (-1 without wakes).
+func add_wake(source: Node3D, length: float, beam: float) -> int:
+	return wake.add(source, length, beam) if wake else -1
+
+
+## Another node or size for a wake (the ship's model changed).
+func set_wake_source(id: int, source: Node3D, length: float, beam: float) -> void:
+	if wake:
+		wake.set_source(id, source, length, beam)
+
+
+## The ship is gone: its wake stays on the sea and fades.
+func release_wake(id: int) -> void:
+	if wake:
+		wake.release(id)
 
 
 ## True for a tile whose water bodies come from the OSM coastline (the sea).

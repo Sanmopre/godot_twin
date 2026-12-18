@@ -17,6 +17,9 @@
 // tiles' surface height, which the wave mesh sits on, as the tiles' sea is not level) in a square of
 // `shore_extent` metres around `shore_center`, with axes `shore_east` / `shore_north` (engine space, updated by Ocean
 // every frame). Wave fronts roll towards the coast, steepen, break into foam and end in a swash line at the water's edge.
+//
+// Ships' wakes: `wake_mask` (WakeField; red: foam, green: slick) in a square of `wake_extent` metres around
+// `wake_center`; foam broken up by noise, the slick lighter (bubbles) and smoother than the sea around it.
 shader_type spatial;
 render_mode cull_disabled, shadows_disabled; // tile winding is inverted: orientation comes from the view
 
@@ -59,6 +62,14 @@ uniform vec2 mesh_coast_fade = vec2(15.0, 120.0);
 uniform float displacement_strength : hint_range(0.0, 2.0) = 1.0;
 uniform float earth_radius = 6371000.0;
 instance uniform bool wave_mesh = false;
+
+group_uniforms wakes; // set by Ocean's WakeField: ships' wakes in a square around the camera
+uniform bool wake_enabled = false;
+uniform sampler2D wake_mask : filter_linear, repeat_disable; // r foam, g smooth slick
+uniform vec3 wake_center = vec3(0.0);
+uniform vec3 wake_east = vec3(1.0, 0.0, 0.0);
+uniform vec3 wake_north = vec3(0.0, 0.0, -1.0);
+uniform float wake_extent = 12000.0;
 
 group_uniforms shore;
 uniform bool shore_enabled = false;
@@ -262,6 +273,28 @@ void fragment() {
 			}
 		}
 	}
+	// --- ships' wakes: churned water (foam broken into patches and streaks fixed to the sea, lighter water under it)
+	// and the smooth slick the turbulent wake leaves (its small waves damped)
+	float aerated = 0.0;
+	if (wake_enabled) {
+		vec3 w = v_flat - wake_center;
+		vec2 wuv = vec2(dot(w, wake_east), -dot(w, wake_north)) / wake_extent + 0.5; // texture v grows southward
+		if (all(greaterThan(wuv, vec2(0.001))) && all(lessThan(wuv, vec2(0.999)))) {
+			// fading out towards the field's edge (no cut where it ends)
+			float wedge = smoothstep(0.0, 0.08, min(min(wuv.x, wuv.y), min(1.0 - wuv.x, 1.0 - wuv.y)));
+			vec2 wk = texture(wake_mask, wuv).rg * wedge;
+			if (wk.x + wk.y > 0.002) {
+				vec2 q = p + noise_offset;
+				float breakup = value_noise(q * 0.07) * 0.6 + value_noise(q * 0.29 + vec2(17.0, 3.0)) * 0.4;
+				float churn = wk.x * (0.45 + 1.1 * breakup);
+				foam = max(foam, smoothstep(0.3, 0.8, churn));
+				// the slick shows from afar too: lighter (bubbles) and glossier water, for minutes
+				aerated = clamp(max(wk.x * 1.5, wk.y * 1.2), 0.0, 1.0);
+				slope *= 1.0 - 0.75 * clamp(wk.y, 0.0, 1.0);
+				sea_roughness *= 1.0 - 0.55 * clamp(wk.y, 0.0, 1.0);
+			}
+		}
+	}
 	foam_factor = clamp(foam, 0.0, 1.0);
 
 	// --- surface frame. grad_u / grad_v: gradients of the pattern coordinates on the surface (~ unit east / north);
@@ -295,7 +328,7 @@ void fragment() {
 	}
 	NORMAL = wn;
 
-	ALBEDO = mix(water_color, foam_color, foam_factor);
+	ALBEDO = mix(mix(water_color, vec3(0.03, 0.11, 0.12), aerated * 0.7), foam_color, foam_factor);
 	fresnel = mix(pow(1.0 - dot(VIEW, NORMAL), 5.0 * exp(-2.69 * sea_roughness)) / (1.0 + 22.7 * pow(sea_roughness, 1.5)), 1.0, REFLECTANCE);
 	ROUGHNESS = (1.0 - fresnel) * foam_factor + sea_roughness * mix(0.25, 1.0, foam_factor);
 	// a lobe reaching under the horizon would blur in the sky's lit ground (khaki sea); from a wave it would only
