@@ -117,6 +117,7 @@ var _shadow_clamp := RID()
 var _shadow_failed := false
 var _shadow_frame := 0
 var _shadow_reading := false
+var _shadow_centre_ecef := PackedFloat64Array()  # where the shadow map's square is (ECEF), moved in whole texels
 
 
 func _ready() -> void:
@@ -349,8 +350,20 @@ func _update_shadows(tail: PackedFloat32Array, engine_to_ecef: Basis, volumes: A
 	var cam_pos := cam.global_position if cam != null else Vector3.ZERO
 	var ground_y: float = -georeference.altitude
 	var centre := Vector3(cam_pos.x, floor_y, cam_pos.z) + Vector3(sun.x, 0.0, sun.z) * ((floor_y - ground_y) / sun.y)
-	var frame := Transform3D(Basis.IDENTITY, centre)
 	var size := shadow_map_size
+	# The square moves over the ground in whole texels from where it was (kept in ECEF: the engine origin follows the
+	# camera): sliding with the camera, the texels would resample the clouds somewhere else every frame and the shadow
+	# edges would crawl
+	var o := PackedFloat64Array([georeference.get_ecef_x(), georeference.get_ecef_y(), georeference.get_ecef_z()])
+	if _shadow_centre_ecef.size() == 3:
+		var prev := engine_to_ecef.inverse() * Vector3(_shadow_centre_ecef[0] - o[0], _shadow_centre_ecef[1] - o[1],
+				_shadow_centre_ecef[2] - o[2])
+		var d := centre - prev
+		var texel := shadow_extent / size
+		centre = prev + Vector3(roundf(d.x / texel) * texel, d.y, roundf(d.z / texel) * texel)
+	var c_ecef := engine_to_ecef * centre
+	_shadow_centre_ecef = PackedFloat64Array([o[0] + c_ecef.x, o[1] + c_ecef.y, o[2] + c_ecef.z])
+	var frame := Transform3D(Basis.IDENTITY, centre)
 	var data := PackedFloat32Array()
 	VolumetricCloudsEffect._append_projection(data, Projection.IDENTITY)
 	VolumetricCloudsEffect._append_projection(data, Projection(frame))

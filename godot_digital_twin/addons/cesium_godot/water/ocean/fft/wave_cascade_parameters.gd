@@ -34,6 +34,12 @@ signal scale_changed
 @export_range(0, 10) var foam_amount := 5.0 :
 	set(value): foam_amount = value; should_generate_spectrum = true; _foam_amount = [value]
 
+## cesium_godot: wavenumbers (rad/m) this cascade carries, [band_min, band_max), so overlapping cascades do not add
+## the same waves twice.
+var band_min := 0.0:
+	set(value): band_min = value; should_generate_spectrum = true
+var band_max := 1e9:
+	set(value): band_max = value; should_generate_spectrum = true
 var spectrum_seed := Vector2i.ZERO
 var should_generate_spectrum := true
 

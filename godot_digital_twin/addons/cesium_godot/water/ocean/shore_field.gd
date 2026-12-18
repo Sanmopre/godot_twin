@@ -8,17 +8,22 @@ extends Node
 ## lowered sea floor (the fetcher's SEA_FLOOR_M (fetch_core), ~5 m under the water) = a cut; land, or a river or lake over land
 ## = coast. Where nothing is loaded (land out of view, a neighbouring sea tile not loaded yet) the edge is
 ## undecided and probed again every `retry_interval`, within the frame budget. Only
-## coast edges are drawn (black lines on white) into a SubViewport covering `extent` metres around the camera, and
-## a jump-flood compute pass turns them into the distance (m) from every pixel to the coast. Unloaded tiles thus
+## coast edges are drawn (black lines on white) into a SubViewport covering `extent` metres around the camera, over
+## the sea tiles' own triangles (magenta: green 0 = sea), and a jump-flood compute pass turns them into the signed
+## distance (m) from every pixel to the coast: positive on the sea, negative elsewhere (land, or no sea tile loaded). Unloaded tiles thus
 ## never make false coasts: they just have no shore waves until they load.
 ##
 ## Each tile is processed once, in its own east/north frame (cached MeshInstance2D), and placed in the field with a
 ## Transform2D. The field is redrawn when the camera has moved `recenter_distance` from its centre or the coastline
-## changed. The texture and its frame (`shore_*` uniforms) go to `material`; the frame is re-expressed in engine
+## changed (a redraw keeps the centre, a move snaps to the grid's pixels, so the distances never jump; the shader
+## gets the new frame with the new texture). The sea tiles are drawn with their surface height, which the texture
+## keeps beside the distance (on land: the nearest sea's), for the wave mesh. The texture and its frame (`shore_*` uniforms) go to `material`; the frame is re-expressed in engine
 ## coordinates every frame, since the floating origin moves. Needs the tileset's ray data (`build_ray_data`,
 ## queried with Cesium3DTileset.raycast) or its physics meshes (`create_physics_meshes`).
 
 const JFA_SHADER := preload("shore_jfa.glsl")
+const HEIGHT_BIAS := 8.0
+const EARTH_RADIUS := 6371000.0
 
 @export var georeference: CesiumGeoreference
 @export var tileset: Cesium3DTileset
@@ -50,9 +55,18 @@ var _tiles := {}  # tile instance id -> _TileCoast
 ## Open edges of all tiles, by position (ECEF, 5 cm): how many tiles have it open. An edge open in two tiles is a
 ## cut between them, not the coast, and needs no probe.
 var _open_edges := {}
+## Centre and axes (ECEF) of the mask being drawn, and of the field the material samples: they change together with
+## the field's content, when the flood of the new mask runs (until then the shader keeps the old frame).
 var _center_ecef := PackedFloat64Array()
 var _east_ecef := Vector3.ZERO
 var _north_ecef := Vector3.ZERO
+var _field_center := PackedFloat64Array()
+var _field_east := Vector3.ZERO
+var _field_north := Vector3.ZERO
+## Sea heights are drawn into the mask as (height - _height_ref + HEIGHT_BIAS), small numbers that half floats keep to mm.
+var _height_ref := 0.0
+var _fill_material: ShaderMaterial
+var _coast_material: CanvasItemMaterial
 var _dirty := true
 var _last_build_ms := -100000
 var _pending_flood := false
@@ -80,6 +94,10 @@ class _TileCoast:
 	var north: Vector3
 	var up: Vector3
 	var node: MeshInstance2D
+	## The tile's sea triangles (tile frame), drawn under the coast lines.
+	var fill: MeshInstance2D
+	## Ellipsoidal height (m) of the sea surface, NAN until the tile's job is done.
+	var sea_height := NAN
 	## Undecided edges: [probe point, edge end a, edge end b] (ECEF offsets from origin), flattened, and their keys.
 	var pending: PackedVector3Array = []
 	var pending_keys: Array = []
@@ -100,15 +118,31 @@ func _ready() -> void:
 	_viewport.disable_3d = true
 	_viewport.transparent_bg = false
 	_viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	_viewport.use_hdr_2d = true  # float mask: the sea heights in blue
 	add_child(_viewport)
+	# Sea triangles: red 1, green 0 (= sea), blue the sea surface's height (UV.x: ellipsoidal metres)
+	var fill_shader := Shader.new()
+	fill_shader.code = """shader_type canvas_item;
+render_mode unshaded;
+uniform float height_ref;
+void fragment() { COLOR = vec4(1.0, 0.0, UV.x - height_ref + %.1f, 1.0); }
+""" % HEIGHT_BIAS
+	_fill_material = ShaderMaterial.new()
+	_fill_material.shader = fill_shader
+	# Coast lines multiply: red 0 (= coast), green and blue (sea and its height) kept
+	_coast_material = CanvasItemMaterial.new()
+	_coast_material.blend_mode = CanvasItemMaterial.BLEND_MODE_MUL
 	var bg := ColorRect.new()
 	bg.color = Color.WHITE
 	bg.size = Vector2(size, size)
 	_viewport.add_child(bg)
 	_init_compute()
+	RenderingServer.frame_pre_draw.connect(_update_uniforms)
 
 
 func _exit_tree() -> void:
+	if RenderingServer.frame_pre_draw.is_connected(_update_uniforms):
+		RenderingServer.frame_pre_draw.disconnect(_update_uniforms)
 	for id in _tiles:
 		if _tiles[id].task_id >= 0:
 			WorkerThreadPool.wait_for_task_completion(_tiles[id].task_id)
@@ -154,16 +188,42 @@ func pending_edge_count() -> int:
 	return n
 
 
-## Distance to the coast (m) at an ECEF point, read back from the GPU (slow: for tests and tools). -1 outside.
+## Ellipsoidal height (m) of the sea surface at the sea tile nearest to an ECEF point; NAN without one.
+func sea_height_near(ecef: PackedFloat64Array) -> float:
+	var best := INF
+	var h := NAN
+	for id in _tiles:
+		var tc: _TileCoast = _tiles[id]
+		if is_nan(tc.sea_height):
+			continue
+		var d := Vector3(tc.origin[0] - ecef[0], tc.origin[1] - ecef[1], tc.origin[2] - ecef[2]).length_squared()
+		if d < best:
+			best = d
+			h = tc.sea_height
+	return h
+
+
+## Signed distance to the coast (m, positive on the sea) at an ECEF point, read back from the GPU (slow: for tests and
+## tools). NAN outside the field.
 func distance_at_ecef(ecef: PackedFloat64Array) -> float:
+	return _field_at_ecef(ecef, 0)
+
+
+## Ellipsoidal height (m) of the sea surface in the field at an ECEF point (the nearest sea tile's off the sea), read
+## back from the GPU (slow: for tests and tools). NAN outside the field.
+func field_height_at_ecef(ecef: PackedFloat64Array) -> float:
+	return _field_at_ecef(ecef, 1)
+
+
+func _field_at_ecef(ecef: PackedFloat64Array, channel: int) -> float:
 	if not _ready_field:
-		return -1.0
-	var d := Vector3(ecef[0] - _center_ecef[0], ecef[1] - _center_ecef[1], ecef[2] - _center_ecef[2])
-	var px := Vector2(d.dot(_east_ecef), -d.dot(_north_ecef)) / extent * size + Vector2(size, size) * 0.5
+		return NAN
+	var d := Vector3(ecef[0] - _field_center[0], ecef[1] - _field_center[1], ecef[2] - _field_center[2])
+	var px := Vector2(d.dot(_field_east), -d.dot(_field_north)) / extent * size + Vector2(size, size) * 0.5
 	if px.x < 0 or px.y < 0 or px.x >= size or px.y >= size:
-		return -1.0
+		return NAN
 	var data := _rd.texture_get_data(_distance, 0)
-	return data.decode_float((int(px.y) * size + int(px.x)) * 4)
+	return data.decode_float(((int(px.y) * size + int(px.x)) * 2 + channel) * 4)
 
 
 func _process(_delta: float) -> void:
@@ -174,8 +234,6 @@ func _process(_delta: float) -> void:
 		_flood()
 		_ready_field = true
 		material.set_shader_parameter(&"shore_enabled", true)
-	if _ready_field:
-		_update_uniforms()
 	_update_tiles()
 	var now := Time.get_ticks_msec()
 	if now - _last_build_ms < min_rebuild_interval * 1000.0:
@@ -186,7 +244,9 @@ func _process(_delta: float) -> void:
 	if moved or _dirty:
 		_last_build_ms = now
 		_dirty = false
-		_build_mask(origin)
+		# a redraw keeps the centre; a move is a whole number of pixels: the grid stays where it was on the ground, so
+		# the distances (shore wave fronts, where the wave mesh ends) do not jump with each rebuild
+		_build_mask(_snapped_center(origin) if moved else _center_ecef)
 
 
 # -------------------------------------------------------------------------------------------------
@@ -202,7 +262,7 @@ func _update_tiles() -> void:
 	for id in _tiles.keys():
 		if not live.has(id):
 			var gone: _TileCoast = _tiles[id]
-			gone.node.queue_free()
+			gone.node.queue_free()  # and its fill
 			if gone.task_id >= 0:
 				_orphan_tasks.append(gone.task_id)
 			for key in gone.keys:
@@ -248,8 +308,15 @@ func _make_tile(tile: MeshInstance3D) -> _TileCoast:
 	tc.north = frame[1]
 	tc.up = frame[2]
 	tc.node = MeshInstance2D.new()
-	tc.node.modulate = Color.BLACK
+	tc.node.self_modulate = Color(0.0, 1.0, 1.0)
+	tc.node.material = _coast_material
+	tc.node.z_index = 1  # coast lines over every tile's sea
 	_viewport.add_child(tc.node)
+	tc.fill = MeshInstance2D.new()
+	tc.fill.material = _fill_material
+	tc.fill.use_parent_material = false
+	tc.fill.z_index = -1
+	tc.node.add_child(tc.fill)
 	if tile.mesh == null or tile.mesh.get_surface_count() == 0:
 		return tc
 	# The triangles are fetched here; finding their open edges (a few hundred ms for a big tile in GDScript) runs on
@@ -266,6 +333,9 @@ func _make_tile(tile: MeshInstance3D) -> _TileCoast:
 		# engine = basis * (ecef - origin): ecef - origin = basis^-1 * engine (small vectors, float32 is enough)
 		inv = georeference.get_tx_ecef_to_engine().basis.inverse(),
 		origin = tc.origin,
+		origin_height = GeoViewCamera.ecef_to_lla(tc.origin[0], tc.origin[1], tc.origin[2])[2],
+		east = tc.east,
+		north = tc.north,
 		up = tc.up,
 		probe_distance = probe_distance,
 	}
@@ -283,8 +353,20 @@ static func _open_edges_job(job: Dictionary) -> void:
 	var probe_distance: float = job.probe_distance
 	var pts := PackedVector3Array()
 	pts.resize(faces.size())
+	var east: Vector3 = job.east
+	var north: Vector3 = job.north
+	var fill := PackedVector2Array()
+	fill.resize(faces.size())
+	var heights := PackedVector2Array()  # UV.x: ellipsoidal height of the vertex
+	heights.resize(faces.size())
+	var h0: float = job.origin_height
 	for i in faces.size():
 		pts[i] = inv * (xf * faces[i])
+		fill[i] = Vector2(pts[i].dot(east), pts[i].dot(north))
+		var u := pts[i].dot(up)
+		heights[i] = Vector2(h0 + u + (pts[i].length_squared() - u * u) / (2.0 * EARTH_RADIUS), 0.0)
+	job.fill = fill
+	job.heights = heights
 	var edges := {}  # key -> [count, a, b, opposite vertex]
 	for t in range(0, pts.size(), 3):
 		for k in 3:
@@ -330,6 +412,17 @@ func _take_job(tc: _TileCoast) -> void:
 	tc.keys = tc.pending_keys.duplicate()
 	for key in tc.keys:
 		_open_edges[key] = _open_edges.get(key, 0) + 1
+	var fill: PackedVector2Array = tc.job.get(&"fill", PackedVector2Array())
+	if fill.size() >= 3:
+		var arrays := []
+		arrays.resize(Mesh.ARRAY_MAX)
+		arrays[Mesh.ARRAY_VERTEX] = fill
+		arrays[Mesh.ARRAY_TEX_UV] = tc.job.heights
+		var mesh := ArrayMesh.new()
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+		tc.fill.mesh = mesh
+		tc.sea_height = tc.job.heights[0].x
+		_dirty = true
 	tc.job = {}
 
 
@@ -466,6 +559,9 @@ func _draw_tile(tc: _TileCoast) -> void:
 
 func _build_mask(center: PackedFloat64Array) -> void:
 	_center_ecef = center
+	var h := sea_height_near(center)
+	_height_ref = h if not is_nan(h) else _height_ref
+	_fill_material.set_shader_parameter(&"height_ref", _height_ref)
 	var frame := _enu_at(center)
 	_east_ecef = frame[0]
 	_north_ecef = frame[1]
@@ -485,6 +581,18 @@ func _build_mask(center: PackedFloat64Array) -> void:
 	_pending_flood = true
 
 
+## `to`, moved within the tangent plane to the nearest whole pixel of the current field's grid.
+func _snapped_center(to: PackedFloat64Array) -> PackedFloat64Array:
+	if _center_ecef.is_empty():
+		return to
+	var d := Vector3(to[0] - _center_ecef[0], to[1] - _center_ecef[1], to[2] - _center_ecef[2])
+	var px := extent / size
+	var up := _east_ecef.cross(_north_ecef)
+	var off := _east_ecef * (roundf(d.dot(_east_ecef) / px) * px) + _north_ecef * (roundf(d.dot(_north_ecef) / px) * px) \
+			+ up * d.dot(up)
+	return PackedFloat64Array([_center_ecef[0] + off.x, _center_ecef[1] + off.y, _center_ecef[2] + off.z])
+
+
 func _origin() -> PackedFloat64Array:
 	return PackedFloat64Array([georeference.get_ecef_x(), georeference.get_ecef_y(), georeference.get_ecef_z()])
 
@@ -494,11 +602,14 @@ func _ecef_to_engine(e: PackedFloat64Array) -> Vector3:
 	return basis * Vector3(e[0] - georeference.get_ecef_x(), e[1] - georeference.get_ecef_y(), e[2] - georeference.get_ecef_z())
 
 
+## Before drawing, after every node has moved (floating origin): the field's frame in engine space.
 func _update_uniforms() -> void:
+	if not _ready_field or georeference == null or material == null:
+		return
 	var basis := georeference.get_tx_ecef_to_engine().basis
-	material.set_shader_parameter(&"shore_center", _ecef_to_engine(_center_ecef))
-	material.set_shader_parameter(&"shore_east", (basis * _east_ecef).normalized())
-	material.set_shader_parameter(&"shore_north", (basis * _north_ecef).normalized())
+	material.set_shader_parameter(&"shore_center", _ecef_to_engine(_field_center))
+	material.set_shader_parameter(&"shore_east", (basis * _field_east).normalized())
+	material.set_shader_parameter(&"shore_north", (basis * _field_north).normalized())
 	material.set_shader_parameter(&"shore_extent", extent)
 
 
@@ -537,12 +648,12 @@ func _init_compute() -> void:
 	var dfmt := RDTextureFormat.new()
 	dfmt.width = size
 	dfmt.height = size
-	dfmt.format = RenderingDevice.DATA_FORMAT_R32_SFLOAT
+	dfmt.format = RenderingDevice.DATA_FORMAT_R32G32_SFLOAT  # signed distance, sea height
 	dfmt.usage_bits = RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT \
 			| RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
 	var init := PackedFloat32Array()
-	init.resize(size * size)
-	init.fill(max_distance)
+	init.resize(size * size * 2)
+	init.fill(-max_distance)  # no sea until the first flood (its heights are unused)
 	_distance = _rd.texture_create(dfmt, RDTextureView.new(), [init.to_byte_array()])
 	_distance_texture = Texture2DRD.new()
 	_distance_texture.texture_rd_rid = _distance
@@ -599,15 +710,21 @@ func _flood() -> void:
 	_rd.compute_list_add_barrier(cl)
 	_dispatch(cl, current, 2, 0, px_size, groups)
 	_rd.compute_list_end()
+	# the material samples the new field from this frame on, in the mask's frame
+	_field_center = _center_ecef
+	_field_east = _east_ecef
+	_field_north = _north_ecef
 
 
 func _dispatch(cl: int, set_index: int, mode: int, step: int, px_size: float, groups: int) -> void:
 	var pc := PackedByteArray()
-	pc.resize(16)
+	pc.resize(24)
 	pc.encode_s32(0, mode)
 	pc.encode_s32(4, step)
 	pc.encode_float(8, px_size)
 	pc.encode_float(12, max_distance)
+	pc.encode_float(16, _height_ref)
+	pc.encode_float(20, HEIGHT_BIAS)
 	_rd.compute_list_bind_uniform_set(cl, _sets[set_index], 0)
 	_rd.compute_list_set_push_constant(cl, pc, pc.size())
 	_rd.compute_list_dispatch(cl, groups, groups, 1)

@@ -5,14 +5,18 @@ extends Node
 ## - Sea tiles (water tiles whose bodies come from the OSM coastline: metadata osm_id "coastline") get `material`
 ##   (ocean.gdshader) as they load; rivers, lakes and reservoirs keep the tileset's water material.
 ## - A WaveGenerator computes the wave cascades on the GPU, `updates_per_second` times per second, and the
-##   material samples them by the tile UV (metres east/north).
+##   material samples them by pattern coordinates fixed to the Earth (see `pattern_latitude`), so every IG instance
+##   shows the same sea.
+## - Near the camera (below `mesh_max_height`) a wave mesh moves the surface: nested square rings, finest at the
+##   camera (`mesh_spacing`), displaced by the cascades, replace the flat tiles within `mesh_radius` wherever the shore
+##   field knows the sea. One draw call of ~100k quads (`mesh_resolution` 64), no CPU work per vertex.
 ## - The sea state is set by `sea_wind` (m/s, the wind the waves were raised by: 5 slight, 10 moderate, 15 rough,
 ##   20+ very rough). A stronger Atmosphere wind takes over; its direction (where it blows from) steers the waves.
 ##   `sea_state` (0..1, in the material) scales the shore waves.
 ## - A ShoreField child keeps the distance to the coast around the camera, for the shore waves.
 ##
-## Needs the Forward+ or Mobile renderer (compute shaders), a water layer whose UV is metres east/north (tiler)
-## and, for the shore waves, the tileset's ray data (`build_ray_data`) or physics meshes (`create_physics_meshes`).
+## Needs the Forward+ or Mobile renderer (compute shaders) and, for the shore waves and the wave mesh, the tileset's
+## ray data (`build_ray_data`) or physics meshes (`create_physics_meshes`).
 
 @export var tileset: Cesium3DTileset
 ## A water tile is sea when its metadata `osm_id` is this (tiler: sea bodies come from the OSM coastline).
@@ -37,17 +41,37 @@ extends Node
 @export var direction_offset := 0.0
 ## Tile length (m) of each cascade, large swell to small ripples, and their wind multipliers. The first one, with
 ## the wind-sea's peak waves (~100-150 m at 12 m/s), is the one still seen from altitude; the shader fades each
-## cascade out where its texels get smaller than a pixel.
+## cascade out where its texels get smaller than a pixel. The spectrum is split between them: each carries the waves
+## it resolves (4 texels and longer) that the cascade before it does not (none twice), so the long cascades, the ones
+## left far away, keep as much detail as they can.
 @export var cascade_lengths := PackedFloat32Array([1500.0, 250.0, 67.0, 17.0])
 @export var cascade_wind := PackedFloat32Array([1.0, 1.0, 0.6, 1.4])
-@export var cascade_displacement := PackedFloat32Array([1.0, 1.0, 0.75, 0.0])
-@export var cascade_normal := PackedFloat32Array([1.0, 1.0, 0.8, 0.3])
+@export var cascade_displacement := PackedFloat32Array([1.0, 1.0, 1.0, 1.0])
+@export var cascade_normal := PackedFloat32Array([1.0, 1.0, 1.0, 1.0])
 ## Whitecap foam per cascade (0 = none), and the Jacobian below which waves break (higher = more foam).
 @export var cascade_foam := PackedFloat32Array([2.0, 2.5, 1.0, 0.0])
-@export_range(0.0, 2.0) var whitecap := 0.35
+@export_range(0.0, 2.0) var whitecap := 0.85
+
+## Latitude (degrees) where the wave pattern's scale is exact. The pattern is a Mercator projection scaled there, the
+## same everywhere and in every IG instance; elsewhere the waves are cos(latitude) / cos(this) larger (+-6 % across
+## the Peninsula from 40, +15 % in the Canaries: set 28 there).
+@export_range(0.0, 70.0) var pattern_latitude := 40.0
 
 @export_group("Shore")
+## Shore waves and the coastline (the wave mesh needs it to know where the sea is).
 @export var shore_waves := true
+
+@export_group("Wave mesh")
+## Waves move the sea surface near the camera (otherwise they only shade the flat tiles).
+@export var wave_mesh := true
+## The mesh replaces the tiles within this distance (m); its waves fade out from 60 % of it.
+@export_range(500.0, 3800.0) var mesh_radius := 3000.0
+## Vertex spacing (m) of the finest ring, around the camera; each next ring doubles it.
+@export_range(0.25, 4.0) var mesh_spacing := 0.5
+## Quads from a ring's centre to its outer edge: 64 makes ~100k quads in all, 32 a quarter of that.
+@export_enum("32:32", "48:48", "64:64") var mesh_resolution := 64
+## The mesh is hidden above this height over the sea (m): from there the waves do not show in the geometry.
+@export var mesh_max_height := 1500.0
 
 var cascades: Array[WaveCascadeParameters] = []
 var generator: WaveGenerator
@@ -59,6 +83,12 @@ var _time := 0.0
 var _next_update := 0.0
 var _applied_wind := Vector2(-1.0, -1.0)
 var _sea_tiles := {}  # instance id -> tile
+var _mesh: MeshInstance3D
+var _mesh_levels := 0
+var _mesh_task := -1
+var _mesh_job := {}
+var _sea_height := NAN
+var _sea_height_at := -100000
 
 
 func _enter_tree() -> void:
@@ -67,6 +97,11 @@ func _enter_tree() -> void:
 
 func _exit_tree() -> void:
 	get_tree().node_added.disconnect(_on_node_added)
+	if RenderingServer.frame_pre_draw.is_connected(_update_frame):
+		RenderingServer.frame_pre_draw.disconnect(_update_frame)
+	if _mesh_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_mesh_task)
+		_mesh_task = -1
 	# the generator frees its textures when it leaves: let go of them first
 	material.set_shader_parameter(&"displacements", null)
 	material.set_shader_parameter(&"normals", null)
@@ -92,12 +127,20 @@ func _ready() -> void:
 	if tileset:
 		for tile in tileset.get_children():
 			_check_tile(tile)
+	if wave_mesh and shore:
+		_start_mesh()
+	# after every node has moved (floating origin, camera): the frame is set for what is drawn
+	RenderingServer.frame_pre_draw.connect(_update_frame)
 
 
 func _process(delta: float) -> void:
 	if generator == null:
 		return
 	_apply_wind()
+	if _mesh_task >= 0 and WorkerThreadPool.is_task_completed(_mesh_task):
+		WorkerThreadPool.wait_for_task_completion(_mesh_task)
+		_mesh_task = -1
+		_finish_mesh()
 	if _time >= _next_update:
 		var step := 1.0 / updates_per_second
 		# clamped: after a hitch (tiles loading) a long step would grow the foam all at once
@@ -182,6 +225,9 @@ func _make_cascades() -> void:
 		c.foam_amount = cascade_foam[i] if i < cascade_foam.size() else 0.0
 		c.spectrum_seed = Vector2i(rng.randi_range(-10000, 10000), rng.randi_range(-10000, 10000))
 		c.time = 120.0 + PI * i  # cascades out of phase
+		# wavenumber of a wave 4 texels long in cascade j: 2 pi / (4 L_j / map_size)
+		c.band_min = PI * map_size / (2.0 * cascade_lengths[i - 1]) if i > 0 else 0.0
+		c.band_max = PI * map_size / (2.0 * cascade_lengths[i]) if i + 1 < cascade_lengths.size() else 1e9
 		cascades.append(c)
 
 
@@ -199,6 +245,134 @@ func _setup_generator() -> void:
 	for c in cascades:
 		scales.append(Vector4(1.0 / c.tile_length.x, 1.0 / c.tile_length.y, c.displacement_scale, c.normal_scale))
 	material.set_shader_parameter(&"map_scales", scales)
+
+
+# -------------------------------------------------------------------------------------------------
+# Pattern frame and wave mesh
+
+## Every frame, before drawing: the pattern frame and the wave mesh around the camera's position on the sea.
+func _update_frame() -> void:
+	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
+	if cam == null or georeference == null or not is_instance_valid(cam):
+		return
+	var to_engine := georeference.get_tx_ecef_to_engine().basis
+	var o := PackedFloat64Array([georeference.get_ecef_x(), georeference.get_ecef_y(), georeference.get_ecef_z()])
+	var off := to_engine.inverse() * cam.global_position  # small: float is enough
+	var lla := GeoViewCamera.ecef_to_lla(o[0] + off.x, o[1] + off.y, o[2] + off.z)
+	var now := Time.get_ticks_msec()
+	if shore and now - _sea_height_at > 500:
+		_sea_height_at = now
+		var h := shore.sea_height_near(PackedFloat64Array([o[0] + off.x, o[1] + off.y, o[2] + off.z]))
+		if not is_nan(h):
+			_sea_height = h
+	var h_sea := _sea_height if not is_nan(_sea_height) else 0.0
+	var c := GeoViewCamera.lla_to_ecef(lla[0], lla[1], h_sea)
+	var center := to_engine * Vector3(c[0] - o[0], c[1] - o[1], c[2] - o[2])
+	# Pattern coordinates: Mercator scaled to metres at pattern_latitude (double here; the shader gets them relative
+	# to `center`, and modulo each cascade's length)
+	const A := 6378137.0
+	const E2 := 0.00669437999014
+	var lat := deg_to_rad(lla[0])
+	var lon := deg_to_rad(lla[1])
+	var c0 := cos(deg_to_rad(pattern_latitude))
+	var w := 1.0 - E2 * sin(lat) * sin(lat)
+	var px := c0 * A * lon
+	var py := c0 * A * log(tan(PI / 4.0 + lat / 2.0))
+	var scale := Vector2(c0 * sqrt(w) / cos(lat), c0 * w * sqrt(w) / ((1.0 - E2) * cos(lat)))
+	var frame := ShoreField._enu_at(c)
+	var east := (to_engine * frame[0]).normalized()
+	var north := (to_engine * frame[1]).normalized()
+	var up := (to_engine * frame[2]).normalized()
+	material.set_shader_parameter(&"pattern_origin", center)
+	material.set_shader_parameter(&"pattern_east", east)
+	material.set_shader_parameter(&"pattern_north", north)
+	material.set_shader_parameter(&"pattern_scale", scale)
+	var offsets := PackedVector2Array()
+	for i in cascades.size():
+		var length := cascades[i].tile_length.x
+		offsets.append(Vector2(fposmod(px, length), fposmod(py, length)))
+	material.set_shader_parameter(&"cascade_offsets", offsets)
+	material.set_shader_parameter(&"noise_offset", Vector2(fposmod(px, 64000.0), fposmod(py, 64000.0)))
+
+	var above := lla[2] - h_sea
+	var active := _mesh != null and wave_mesh and shore != null and shore.is_ready() and not is_nan(_sea_height) \
+			and above < mesh_max_height and above > -5.0
+	material.set_shader_parameter(&"mesh_active", active)
+	if _mesh:
+		_mesh.visible = active
+	if not active:
+		return
+	var coarsest_step := mesh_spacing * pow(2.0, _mesh_levels + 1)
+	material.set_shader_parameter(&"mesh_center", center)
+	material.set_shader_parameter(&"mesh_height", h_sea)
+	material.set_shader_parameter(&"mesh_up", up)
+	material.set_shader_parameter(&"mesh_phase", Vector2(fposmod(px, coarsest_step), fposmod(py, coarsest_step)))
+	material.set_shader_parameter(&"mesh_spacing", mesh_spacing)
+	material.set_shader_parameter(&"mesh_radius", mesh_radius)
+
+
+## Builds the ring mesh on a worker thread.
+func _start_mesh() -> void:
+	var m := mesh_resolution
+	var levels := 1
+	while m * mesh_spacing * pow(2.0, levels - 1) < mesh_radius * 1.3:  # the pattern scale can shrink it ~20 %
+		levels += 1
+	_mesh_levels = levels
+	_mesh_job = {m = m, levels = levels, spacing = mesh_spacing}
+	_mesh_task = WorkerThreadPool.add_task(_ring_job.bind(_mesh_job), false, "Ocean wave mesh")
+
+
+## Worker thread: nested square rings, `m` quads from the centre to each ring's edge, the spacing doubling per ring
+## (ring 0 is a full square). Vertex: position (x, 0, z) = (east, north) in pattern metres; UV = (ring, morph), morph
+## rising from 0 at 70 % of the ring to 1 at 95 % (its outer edge matches the next ring).
+static func _ring_job(job: Dictionary) -> void:
+	var m: int = job.m
+	var side := 2 * m + 1
+	var verts := PackedVector3Array()
+	var uvs := PackedVector2Array()
+	var idx := PackedInt32Array()
+	for level in job.levels:
+		var s: float = job.spacing * pow(2.0, level)
+		var base := verts.size()
+		for j in range(-m, m + 1):
+			for i in range(-m, m + 1):
+				verts.append(Vector3(i * s, 0.0, j * s))
+				var cheb := maxi(absi(i), absi(j)) / float(m)
+				uvs.append(Vector2(level, clampf((cheb - 0.7) / 0.25, 0.0, 1.0)))
+		var hole := m / 2 if level > 0 else 0
+		for j in range(-m, m):
+			for i in range(-m, m):
+				if i >= -hole and i < hole and j >= -hole and j < hole:
+					continue
+				var a := base + (j + m) * side + (i + m)
+				# diagonals alternate (symmetric triangulation)
+				if (i + j) & 1:
+					idx.append_array([a, a + side, a + 1, a + 1, a + side, a + side + 1])
+				else:
+					idx.append_array([a, a + side, a + side + 1, a, a + side + 1, a + 1])
+	job.verts = verts
+	job.uvs = uvs
+	job.idx = idx
+
+
+func _finish_mesh() -> void:
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = _mesh_job.verts
+	arrays[Mesh.ARRAY_TEX_UV] = _mesh_job.uvs
+	arrays[Mesh.ARRAY_INDEX] = _mesh_job.idx
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	mesh.custom_aabb = AABB(Vector3(-1e7, -1e7, -1e7), Vector3(2e7, 2e7, 2e7))  # placed by the shader: never culled
+	_mesh_job = {}
+	_mesh = MeshInstance3D.new()
+	_mesh.name = "WaveMesh"
+	_mesh.mesh = mesh
+	_mesh.material_override = material
+	_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_mesh.set_instance_shader_parameter(&"wave_mesh", true)
+	_mesh.visible = false
+	add_child(_mesh)
 
 
 func _apply_wind() -> void:

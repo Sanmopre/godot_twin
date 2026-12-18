@@ -27,6 +27,8 @@ layout(push_constant) restrict readonly uniform PushConstants {
 	float detail;
 	float spread;
 	uint cascade_index;
+	float band_min; // cesium_godot: this cascade's wavenumber band (rad/m), so cascades do not count waves twice
+	float band_max;
 };
 
 // --- HELPER FUNCTIONS ---
@@ -111,7 +113,11 @@ vec2 get_spectrum_amplitude(in ivec2 id, in ivec2 map_size) {
 	float w_norm = dispersion[1] / k * dk.x*dk.y;
 	float s = TMA_spectrum(w, peak_frequency, alpha);
 	float d = mix(0.5/PI, hasselmann_directional_spread(w, peak_frequency, wind_speed, theta), 1.0 - spread) * exp(-(1.0-detail)*(1.0-detail) * k*k);
-	return gaussian(hash(uvec2(id + seed))) * sqrt(2.0 * s * d * w_norm);
+	float band = (k >= band_min && k < band_max) ? 1.0 : 0.0;
+	// cesium_godot: h(k) = h0(k) e^iwt + conj(h0(-k)) e^-iwt carries each wave twice, so E|h0|^2 = S dk / 2 and, with a
+	// unit gaussian per component, h0 = xi sqrt(S dk / 4): the height's variance is the spectrum's m0 (upstream
+	// sqrt(2 S dk): 2.8 times the height)
+	return gaussian(hash(uvec2(id + seed))) * sqrt(0.25 * s * d * w_norm) * band;
 }
 
 void main() {
