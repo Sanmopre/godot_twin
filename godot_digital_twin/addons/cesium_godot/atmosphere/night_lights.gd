@@ -181,8 +181,8 @@ func _lamp_model(mesh: Mesh) -> Array:
 	var result := []
 	var box := mesh.get_aabb()
 	var ok := box.end.y >= min_lamp_height and mesh.get_surface_count() > 0
-	var best: Material = null
-	var best_volume := INF
+	var heads := [] # [volume, material] of the surfaces in the top quarter
+	var low := {} # materials used below the light: the post, and a bulb that shares its pictures with it
 	for s in mesh.get_surface_count():
 		var m := mesh.surface_get_material(s)
 		if m == null or m.has_meta(&"emissive_strength") or not str(m.get_meta(&"surface_material", "")) in lamp_surfaces:
@@ -197,10 +197,17 @@ func _lamp_model(mesh: Mesh) -> Array:
 		for p in v:
 			sb = sb.expand(p)
 		var volume := maxf(sb.size.x, 0.01) * maxf(sb.size.y, 0.01) * maxf(sb.size.z, 0.01)
-		if sb.get_center().y > box.position.y + box.size.y * 0.75 and volume < best_volume:
-			best_volume = volume
-			best = m
+		if sb.position.y < box.position.y + box.size.y * 0.5:
+			low[m] = true
+		elif sb.get_center().y > box.position.y + box.size.y * 0.75:
+			heads.append([volume, m])
 	if ok:
+		var best: Material = null
+		var best_volume := INF
+		for head in heads:
+			if head[0] < best_volume and not low.has(head[1]):
+				best_volume = head[0]
+				best = head[1]
 		result = [box.end.y - lamp_drop, best]
 		# Transparent parts (the lantern's glass) get a depth pre-pass: otherwise they write no depth, and the
 		# clouds' composite (after the transparent pass) paints a cloud far behind over them
@@ -497,6 +504,8 @@ func _add_rooms(node: GeometryInstance3D) -> void:
 	for s in mesh.get_surface_count():
 		var m := mesh.surface_get_material(s)
 		if m is StandardMaterial3D and m.has_meta(&"lit_share"):
+			# The picture as it is: exporters write a weak factor, so that rooms do not glow by day in other viewers
+			(m as StandardMaterial3D).emission = Color.WHITE
 			_rooms[m.get_instance_id()] = [m, float(m.get_meta(&"lit_share"))]
 
 
