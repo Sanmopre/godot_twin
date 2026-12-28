@@ -22,9 +22,7 @@
 #include <chrono>
 #include <cstdint>
 #include <type_traits>
-#define SPDLOG_COMPILED_LIB
 #include "Models/CesiumGlobe.h"
-#define SPDLOG_FMT_EXTERNAL
 
 #include "missing_functions.hpp"
 #include "Cesium3DTilesSelection/Tile.h"
@@ -72,6 +70,7 @@ using namespace godot;
 #include "../Utils/CesiumMathUtils.h"
 #include "../Implementations/GodotFileAssetAccessor.h"
 #include "../Implementations/GodotPrepareRenderResources.h"
+#include "../Implementations/RemoteAssetAccessor.h"
 #include "Cesium3DTilesContent/registerAllTileContentTypes.h"
 #include "../Utils/CesiumVariantHash.h"
 #include <glm/gtc/quaternion.hpp>
@@ -228,7 +227,9 @@ Cesium3DTileset::Cesium3DTileset()
 
 
 Cesium3DTileset::~Cesium3DTileset() {
-	// Trivial, but GCC complains if this is not in the implementation file
+	if (this->m_remoteAccessor != nullptr) {
+		this->m_remoteAccessor->cancel();
+	}
 }
 
 void Cesium3DTileset::set_maximum_screen_space_error(real_t error)
@@ -720,6 +721,25 @@ Dictionary Cesium3DTileset::get_frame_stats() const {
 	return stats;
 }
 
+Dictionary Cesium3DTileset::get_stream_stats() const {
+	Dictionary result;
+	if (this->m_remoteAccessor == nullptr) {
+		return result;
+	}
+	const RemoteAssetStats& stats = this->m_remoteAccessor->stats();
+	result["pending"] = stats.pending.load();
+	result["requests"] = static_cast<int64_t>(stats.requests.load());
+	result["downloaded_bytes"] = static_cast<int64_t>(stats.downloadedBytes.load());
+	result["cache_hits"] = static_cast<int64_t>(stats.cacheHits.load());
+	result["confirmed"] = static_cast<int64_t>(stats.confirmed.load());
+	result["used_offline"] = static_cast<int64_t>(stats.usedOffline.load());
+	result["retries"] = static_cast<int64_t>(stats.retries.load());
+	result["failures"] = static_cast<int64_t>(stats.failures.load());
+	result["server_reachable"] = stats.serverReachable.load();
+	result["cache_bytes"] = static_cast<int64_t>(this->m_remoteAccessor->cache_size());
+	return result;
+}
+
 void Cesium3DTileset::count_tile_created(double milliseconds, double meshMs, double multimeshMs, double collisionMs) {
 	this->m_pendingStats.tilesCreated++;
 	this->m_pendingStats.createMs += milliseconds;
@@ -804,7 +824,7 @@ void Cesium3DTileset::load_tileset()
 		options.contentOptions.ktx2TranscodeTargets = CesiumGltf::Ktx2TranscodeTargets(formats, true);
 	}
 
-	// Accepts res://, user://, file:// and absolute paths
+	// Accepts http://, https://, res://, user://, file:// and absolute paths
 	const String url = GodotFileAssetAccessor::normalize_local_url(this->m_url);
 	if (url.is_empty()) {
 		ERR_PRINT("[3D Tiles] Cesium3DTileset has no url set");
@@ -814,17 +834,36 @@ void Cesium3DTileset::load_tileset()
 	this->m_rayTargets.clear();
 	this->m_rayTargetsDirty = true;
 	this->m_activeTileset = std::make_unique<Cesium3DTilesSelection::Tileset>(
-		this->create_tileset_externals(),
+		this->create_tileset_externals(url),
 		url.utf8().get_data(),
 		options
 	);
 }
 
-Cesium3DTilesSelection::TilesetExternals Cesium3DTileset::create_tileset_externals()
+Cesium3DTilesSelection::TilesetExternals Cesium3DTileset::create_tileset_externals(const String& url)
 {
-	// Local files only (no HTTP stack, no request cache); gzip-compressed content is supported
-	auto fileAccessor = std::make_shared<GodotFileAssetAccessor>();
-	auto gunzipAccessor = std::make_shared<CesiumAsync::GunzipAssetAccessor>(fileAccessor);
+	if (this->m_remoteAccessor != nullptr) {
+		this->m_remoteAccessor->cancel(); // of the tileset before this one
+		this->m_remoteAccessor = nullptr;
+	}
+	std::shared_ptr<CesiumAsync::IAssetAccessor> accessor;
+	const std::string rootUrl = url.utf8().get_data();
+	if (RemoteAssetAccessor::is_remote_url(rootUrl)) {
+		std::shared_ptr<TileDiskCache> diskCache;
+		const String folder = this->m_diskCachePath.strip_edges();
+		if (!folder.is_empty() && this->m_diskCacheMegabytes > 0) {
+			diskCache = TileDiskCache::open(
+				ProjectSettings::get_singleton()->globalize_path(folder).utf8().get_data(),
+				static_cast<uint64_t>(this->m_diskCacheMegabytes) * 1024 * 1024);
+		}
+		this->m_remoteAccessor = std::make_shared<RemoteAssetAccessor>(
+			rootUrl, diskCache, static_cast<int64_t>(this->m_diskCacheCheckHours * 3600.0));
+		accessor = this->m_remoteAccessor;
+	} else {
+		accessor = std::make_shared<GodotFileAssetAccessor>();
+	}
+	// Tiles that are stored gzipped, from either
+	auto gunzipAccessor = std::make_shared<CesiumAsync::GunzipAssetAccessor>(accessor);
 
 	auto taskProcessor = ThreadPoolTaskProcessor::shared();
 	CesiumAsync::AsyncSystem asyncSystem(taskProcessor);
@@ -1023,6 +1062,15 @@ void Cesium3DTileset::_bind_methods()
 	
 	ClassDB::bind_method(D_METHOD("get_url"), &Cesium3DTileset::get_url);
 	ADD_PROPERTY(PropertyInfo(Variant::STRING, "url", PROPERTY_HINT_GLOBAL_FILE, "*.json"), "set_url", "get_url");
+	ClassDB::bind_method(D_METHOD("set_disk_cache_path", "path"), &Cesium3DTileset::set_disk_cache_path);
+	ClassDB::bind_method(D_METHOD("get_disk_cache_path"), &Cesium3DTileset::get_disk_cache_path);
+	ADD_PROPERTY(PropertyInfo(Variant::STRING, "disk_cache_path", PROPERTY_HINT_GLOBAL_DIR), "set_disk_cache_path", "get_disk_cache_path");
+	ClassDB::bind_method(D_METHOD("set_disk_cache_megabytes", "megabytes"), &Cesium3DTileset::set_disk_cache_megabytes);
+	ClassDB::bind_method(D_METHOD("get_disk_cache_megabytes"), &Cesium3DTileset::get_disk_cache_megabytes);
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "disk_cache_megabytes", PROPERTY_HINT_RANGE, "0,1048576,1,or_greater"), "set_disk_cache_megabytes", "get_disk_cache_megabytes");
+	ClassDB::bind_method(D_METHOD("set_disk_cache_check_hours", "hours"), &Cesium3DTileset::set_disk_cache_check_hours);
+	ClassDB::bind_method(D_METHOD("get_disk_cache_check_hours"), &Cesium3DTileset::get_disk_cache_check_hours);
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "disk_cache_check_hours", PROPERTY_HINT_RANGE, "0,720,0.1,or_greater"), "set_disk_cache_check_hours", "get_disk_cache_check_hours");
 
 	ClassDB::bind_method(D_METHOD("set_show_hierarchy", "showHierarchy"), &Cesium3DTileset::set_show_hierarchy);
 	ClassDB::bind_method(D_METHOD("get_show_hierarchy"), &Cesium3DTileset::get_show_hierarchy);
@@ -1035,6 +1083,7 @@ void Cesium3DTileset::_bind_methods()
 	ClassDB::bind_method(D_METHOD("update_tileset", "camera_transform"), &Cesium3DTileset::update_tileset);
 	ClassDB::bind_method(D_METHOD("update_tileset_views", "cameras"), &Cesium3DTileset::update_tileset_views);
 	ClassDB::bind_method(D_METHOD("get_frame_stats"), &Cesium3DTileset::get_frame_stats);
+	ClassDB::bind_method(D_METHOD("get_stream_stats"), &Cesium3DTileset::get_stream_stats);
 	ClassDB::bind_method(D_METHOD("set_debug_bounding_volumes_func", "onTileDrawn"), &Cesium3DTileset::set_debug_boundig_volumes_func);
 	ClassDB::bind_method(D_METHOD("free_tile"), &Cesium3DTileset::free_tile);
 	ClassDB::bind_method(D_METHOD("set_for_each_tile_func", "onTileFunc"), &Cesium3DTileset::set_for_each_tile_func);
@@ -1071,7 +1120,7 @@ PackedStringArray Cesium3DTileset::_get_configuration_warnings() const {
 		warnings.push_back("Cesium3DTileset must be a child of a CesiumGeoreference.");
 	}
 	if (this->m_url.strip_edges().is_empty()) {
-		warnings.push_back("Set \"url\" to a local tileset.json (res://, user://, or an absolute path).");
+		warnings.push_back("Set \"url\" to a tileset.json: a web address (http://, https://), res://, user://, or an absolute path.");
 	}
 	return warnings;
 }
