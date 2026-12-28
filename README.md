@@ -78,6 +78,7 @@ godot --path .            # or open test_project/project.godot in the editor
 # Headless smoke test (exit code 0 = tiles loaded and visible):
 godot --headless --path . --script res://tests/smoke_local_tileset.gd
 godot --headless --path . --script res://tests/test_multiview.gd   # multi-view cameras
+godot --headless --path . --script res://tests/test_lod_fade.gd    # soft changes between levels of detail
 godot --path . res://scenes/multiview_demo.tscn                     # multi-view demo
 ```
 
