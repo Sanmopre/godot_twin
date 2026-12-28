@@ -496,6 +496,8 @@ Ref<StandardMaterial3D> create_material(const TileMaterialData& data, bool useVe
 		material->set_emission(data.emissive);
 		material->set_emission_energy_multiplier(data.emissiveStrength);
 		if (emissiveTexture.is_valid()) {
+			// glTF: factor x texture. Godot adds them by default, which turns every lit picture nearly white
+			material->set_emission_operator(BaseMaterial3D::EMISSION_OP_MULTIPLY);
 			material->set_texture(BaseMaterial3D::TEXTURE_EMISSION, emissiveTexture);
 		}
 	}
