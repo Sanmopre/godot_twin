@@ -12,7 +12,7 @@ extends Node
 @export var camera: Camera3D
 @export var enabled := true
 ## Most that a dark image is brightened (2 = one stop).
-@export_range(1.0, 8.0) var max_gain := 2.4
+@export_range(1.0, 8.0) var max_gain := 3.5
 ## Mean luminance of the image (display units before tonemapping) from which nothing is brightened.
 @export_range(0.05, 1.0) var bright_enough := 0.20
 ## How fast it follows (1/s).
