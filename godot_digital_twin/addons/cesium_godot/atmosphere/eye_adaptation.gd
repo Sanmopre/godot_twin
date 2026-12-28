@@ -1,0 +1,62 @@
+class_name EyeAdaptation
+extends Node
+## Lets a camera adapt to where it looks, like an eye or a photographer: the Atmosphere exposes for ground in the full
+## sun, which leaves a narrow street in the shade almost black. By day the image is brightened up to max_gain when
+## most of it is dark; images that already are bright stay as they are, and so does the night, which the Atmosphere
+## exposes itself.
+##
+## It uses the camera's automatic exposure, which works on the finished image. What is rendered (and what the sensors
+## read) does not change. A camera with attributes of its own is left alone.
+
+@export var atmosphere: Atmosphere
+@export var camera: Camera3D
+@export var enabled := true
+## Most that a dark image is brightened (2 = one stop).
+@export_range(1.0, 8.0) var max_gain := 2.4
+## Mean luminance of the image (display units before tonemapping) from which nothing is brightened.
+@export_range(0.05, 1.0) var bright_enough := 0.20
+## How fast it follows (1/s).
+@export_range(0.1, 20.0) var speed := 1.5
+## By night, below this elevation of the sun (degrees), there is no gain; it fades in over the next 8 degrees.
+@export var night_elevation := -4.0
+
+var _attributes := CameraAttributesPractical.new()
+
+
+func _ready() -> void:
+	add_to_group(&"eye_adaptation")
+	process_priority = 115 # after Atmosphere (110)
+	if atmosphere == null:
+		atmosphere = get_tree().get_first_node_in_group(&"atmosphere") as Atmosphere
+	_attributes.auto_exposure_enabled = true
+	_attributes.auto_exposure_scale = bright_enough
+
+
+func _exit_tree() -> void:
+	if camera != null and is_instance_valid(camera) and camera.attributes == _attributes:
+		camera.attributes = null
+
+
+## Gain allowed now, from the sun's elevation (degrees).
+func allowed_gain(sun_elevation: float) -> float:
+	return lerpf(1.0, max_gain, smoothstep(night_elevation, night_elevation + 8.0, sun_elevation))
+
+
+func _process(_delta: float) -> void:
+	if camera == null or not is_instance_valid(camera):
+		return
+	if not enabled:
+		if camera.attributes == _attributes:
+			camera.attributes = null
+		return
+	if camera.attributes == null:
+		camera.attributes = _attributes
+	var elevation := 90.0
+	if atmosphere != null and atmosphere.celestial_lights != null:
+		elevation = atmosphere.celestial_lights.sun_azimuth_elevation.y
+	# The engine scales the image by scale / mean luminance, with the mean held between two limits given as
+	# sensitivities (ISO; luminance = ISO * 0.125 / 100)
+	_attributes.auto_exposure_scale = bright_enough
+	_attributes.auto_exposure_speed = speed
+	_attributes.auto_exposure_max_sensitivity = bright_enough * 800.0
+	_attributes.auto_exposure_min_sensitivity = bright_enough * 800.0 / allowed_gain(elevation)

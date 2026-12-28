@@ -10,6 +10,8 @@ extends Node
 ## - Lit windows: textured materials of window_surfaces (plaster, stone, brick facades) get an additive pass
 ##   (next_pass) that lights the glass of their texture (dark, bluish texels: facades without windows have none),
 ##   a random share of windows lit by the local time of day.
+## - Rooms: detailed buildings carry their windows as materials with their own picture of the lit room (emission) and
+##   the share of all windows from which on it is lit (meta lit_share): each kind of room is on or off as a whole.
 ## - The city's glow: the lamps around the camera light the fog and the clouds from below
 ##   (Atmosphere.ground_glow_luminance) and count in the exposure (Atmosphere.artificial_illuminance_lux).
 ##
@@ -66,6 +68,9 @@ const WINDOW_SHADER := preload("night_windows.gdshader")
 ## Brightest a lit window is drawn (display units, 1 = white): the night's exposure is raised to keep the scene
 ## readable, which would blow lit windows out into glare.
 @export var window_max_display := 0.7
+## The same for the rooms behind the windows of detailed buildings, whose pictures are darker than one flat colour.
+@export var room_luminance := 6.0
+@export var room_max_display := 1.1
 @export var window_color := Color(1.0, 0.68, 0.32)
 ## Share of windows lit at each local hour (0 = midnight), interpolated.
 @export var window_lit_by_hour := PackedFloat32Array([0.30, 0.22, 0.15, 0.10, 0.08, 0.10, 0.25, 0.35, 0.25, 0.15,
@@ -90,6 +95,8 @@ var night := 0.0
 var _batches := {}
 # Facade materials with windows: StandardMaterial3D instance id -> [material, window ShaderMaterial]
 var _facades := {}
+# Rooms with a light: StandardMaterial3D instance id -> [material, share of lit windows from which on it is lit]
+var _rooms := {}
 var _sprite_material: ShaderMaterial
 var _lamp_lit_materials := {} # instance id -> StandardMaterial3D (the lamp's light material)
 var _lights: Array[SpotLight3D] = []
@@ -136,7 +143,9 @@ func _on_node_added(node: Node) -> void:
 		return
 	if node is MultiMeshInstance3D:
 		_add_lamp_batch.call_deferred(node)
+		_add_rooms.call_deferred(node)
 	else:
+		_add_rooms.call_deferred(node)
 		_add_facades.call_deferred(node)
 
 
@@ -366,6 +375,27 @@ func _add_facades(mi: MeshInstance3D) -> void:
 			standard.next_pass = windows
 
 
+func _add_rooms(node: GeometryInstance3D) -> void:
+	if not is_instance_valid(node):
+		return
+	var mesh: Mesh = null
+	if node is MultiMeshInstance3D:
+		mesh = (node as MultiMeshInstance3D).multimesh.mesh if (node as MultiMeshInstance3D).multimesh != null else null
+	elif node is MeshInstance3D:
+		mesh = (node as MeshInstance3D).mesh
+	if mesh == null:
+		return
+	for s in mesh.get_surface_count():
+		var m := mesh.surface_get_material(s)
+		if m is StandardMaterial3D and m.has_meta(&"lit_share"):
+			_rooms[m.get_instance_id()] = [m, float(m.get_meta(&"lit_share"))]
+
+
+## How much a room is lit (0..1) when `share` of all windows are: it switches on around its own lit_share.
+static func room_light(lit_share: float, share: float) -> float:
+	return smoothstep(lit_share - 0.02, lit_share + 0.02, share)
+
+
 const MASK_SIZE := 128
 # Glass mask of each facade texture: Texture2D instance id -> [ImageTexture or null, glass share]
 var _glass_masks := {}
@@ -497,6 +527,15 @@ func _process(_delta: float) -> void:
 			w.set_shader_parameter(&"lit_fraction", lit_fraction)
 			w.set_shader_parameter(&"color", Vector3(window_color.r, window_color.g, window_color.b))
 			w.set_shader_parameter(&"extinction", extinction)
+
+	# Rooms
+	var room_energy := minf(PI * room_luminance * exposure, room_max_display) * night
+	for id in _rooms.keys():
+		var room: StandardMaterial3D = _rooms[id][0]
+		if not is_instance_valid(room):
+			_rooms.erase(id)
+			continue
+		room.emission_energy_multiplier = room_energy * room_light(_rooms[id][1], lit_fraction)
 
 
 ## Average illuminance of the lit ground around the camera, from the lamps within a radius that grows with the

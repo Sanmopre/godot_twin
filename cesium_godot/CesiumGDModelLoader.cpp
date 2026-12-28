@@ -437,6 +437,10 @@ TileMaterialData extract_material(const Model& model, const CesiumGltf::Material
 	result.castShadows = shadowIt != material.extras.end() && shadowIt->second.isBool() ? shadowIt->second.getBool() : !result.water;
 	auto lightIt = material.extras.find("light");
 	result.light = lightIt != material.extras.end() && lightIt->second.isBool() && lightIt->second.getBool();
+	auto litIt = material.extras.find("lit_share");
+	if (litIt != material.extras.end() && litIt->second.isNumber()) {
+		result.litShare = static_cast<float>(litIt->second.getSafeNumberOrDefault<double>(-1.0));
+	}
 	// "surface_material"; tilesets written before the tiler's rename call it "spain_material"
 	for (const char* key : {"surface_material", "spain_material"}) {
 		auto surfaceIt = material.extras.find(key);
@@ -505,6 +509,11 @@ Ref<StandardMaterial3D> create_material(const TileMaterialData& data, bool useVe
 		case 1:
 			material->set_transparency(BaseMaterial3D::TRANSPARENCY_ALPHA_SCISSOR);
 			material->set_alpha_scissor_threshold(data.alphaCutoff);
+			if (data.surfaceMaterial == "vegetation") {
+				// Leaves let part of the light through: a crown against the sun glows instead of turning black
+				material->set_feature(BaseMaterial3D::FEATURE_BACKLIGHT, true);
+				material->set_backlight(Color(0.30f, 0.36f, 0.14f));
+			}
 			break;
 		case 2:
 			material->set_transparency(BaseMaterial3D::TRANSPARENCY_ALPHA);
@@ -1364,6 +1373,10 @@ public:
 					m_options.lightMaterials->push_back(material->get_instance_id());
 				}
 			}
+			if (materialData.litShare >= 0.0f) {
+				material->set_meta("lit_share", materialData.litShare);
+				material->set_emission_energy_multiplier(0.0f);
+			}
 			m_cache.insert(key, material);
 		}
 		m_keys.push_back(key);
@@ -1412,6 +1425,7 @@ public:
 		append(image_identity(m.emissiveImage));
 		append(m.emissiveStrength);
 		append(m.light);
+		append(m.litShare);
 		append(m.unlit);
 		append(m.alphaMode);
 		append(m.alphaCutoff);
