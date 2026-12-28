@@ -7,6 +7,9 @@ extends Node
 ##   have meta emissive_strength) get a glowing lamp (the smallest surface at the top of the model), a glow sprite
 ##   that keeps a few pixels wide and fades with distance, and the nearest lamp_lights of them a real light
 ##   (SpotLight3D) that lights the street below.
+## - Lanterns: other lamps, also those merged into the mesh of a tile (detailed districts). Their glass is a material of
+##   lamp_surfaces that is transparent or has an emission; each piece of glass wide enough to be a lantern (not the
+##   bulbs of a string of lights) gets an OmniLight3D of its own, which lights the walls and the street around it.
 ## - Lit windows: textured materials of window_surfaces (plaster, stone, brick facades) get an additive pass
 ##   (next_pass) that lights the glass of their texture (dark, bluish texels: facades without windows have none),
 ##   a random share of windows lit by the local time of day.
@@ -58,6 +61,17 @@ const WINDOW_SHADER := preload("night_windows.gdshader")
 @export var sprite_size := 0.9
 @export var sprite_fade := Vector2(3000.0, 9000.0)
 
+@export_group("Lanterns")
+## Narrowest glass that is a lantern (m).
+@export var min_lantern_width := 0.15
+## Luminous intensity of a lantern (cd), and how far its light reaches (m).
+@export var lantern_intensity := 400.0
+@export var lantern_range := 14.0
+## Brightest a white surface 3 m from a lantern is drawn (display units, 1 = white).
+@export var lantern_pool_max_display := 0.5
+## Lanterns farther than this from the camera light nothing (m); they fade out over the last third.
+@export var lantern_distance := 120.0
+
 @export_group("Windows")
 ## Surface materials (meta surface_material) of facades that may have windows (textured ones only).
 @export var window_surfaces := PackedStringArray(["plaster", "stone", "brick"])
@@ -100,6 +114,8 @@ var _rooms := {}
 var _sprite_material: ShaderMaterial
 var _lamp_lit_materials := {} # instance id -> StandardMaterial3D (the lamp's light material)
 var _lights: Array[SpotLight3D] = []
+# Lights of the lanterns, children of their mesh: they move, hide and go with their tile
+var _lanterns: Array[OmniLight3D] = []
 var _light_root: Node3D
 var _next_update := 0.0
 var _windows_attached := false
@@ -143,9 +159,11 @@ func _on_node_added(node: Node) -> void:
 		return
 	if node is MultiMeshInstance3D:
 		_add_lamp_batch.call_deferred(node)
+		_add_lanterns.call_deferred(node)
 		_add_rooms.call_deferred(node)
 	else:
 		_add_rooms.call_deferred(node)
+		_add_lanterns.call_deferred(node)
 		_add_facades.call_deferred(node)
 
 
@@ -341,6 +359,97 @@ func _place_lights() -> void:
 		light.visible = true
 
 
+# --- Lanterns -----------------------------------------------------------------------------
+
+# Lanterns of the meshes already looked at: Mesh instance id -> their lights' positions (local)
+var _lantern_meshes := {}
+
+
+func _add_lanterns(node: GeometryInstance3D) -> void:
+	if not is_instance_valid(node) or not node.is_inside_tree() or node.has_node(^"Lantern"):
+		return
+	var instances := (node as MultiMeshInstance3D).multimesh if node is MultiMeshInstance3D else null
+	var mesh: Mesh = instances.mesh if instances != null else (node as MeshInstance3D).mesh if node is MeshInstance3D else null
+	if mesh == null:
+		return
+	var positions := _lantern_positions(mesh, instances != null)
+	if instances == null:
+		for p in positions:
+			_add_lantern(node, p)
+	else:
+		for i in instances.instance_count if not positions.is_empty() else 0:
+			for p in positions:
+				_add_lantern(node, instances.get_instance_transform(i) * p)
+
+
+func _add_lantern(node: Node3D, position: Vector3) -> void:
+	var light := OmniLight3D.new()
+	light.name = "Lantern"
+	light.position = position
+	light.light_color = lamp_color
+	light.light_specular = 0.3
+	light.omni_range = lantern_range
+	# Softer than the inverse square: a lantern hangs close to its wall, and in a narrow street its light also comes
+	# back from the walls
+	light.omni_attenuation = 1.0
+	light.distance_fade_enabled = true
+	light.distance_fade_begin = lantern_distance * 2.0 / 3.0
+	light.distance_fade_length = lantern_distance / 3.0
+	light.visible = false
+	node.add_child(light)
+	_lanterns.append(light)
+
+
+## Centres of the lanterns' glass in `mesh`. Instanced lamp posts that have a street lamp's light are left out.
+func _lantern_positions(mesh: Mesh, instanced: bool) -> PackedVector3Array:
+	var id := mesh.get_instance_id()
+	if _lantern_meshes.has(id):
+		return _lantern_meshes[id]
+	var result := PackedVector3Array()
+	for s in mesh.get_surface_count():
+		var m := mesh.surface_get_material(s) as StandardMaterial3D
+		if m == null or m.has_meta(&"emissive_strength") or not str(m.get_meta(&"surface_material", "")) in lamp_surfaces:
+			continue
+		if m.transparency == BaseMaterial3D.TRANSPARENCY_DISABLED and not m.emission_enabled \
+				and not _lamp_lit_materials.has(m.get_instance_id()):
+			continue
+		if instanced and not _lamp_model(mesh).is_empty():
+			break
+		_lamp_lit_materials[m.get_instance_id()] = m
+		for box in _pieces(mesh.surface_get_arrays(s)[Mesh.ARRAY_VERTEX]):
+			if maxf(box.size.x, box.size.z) >= min_lantern_width:
+				result.append(box.get_center())
+	_lantern_meshes[id] = result
+	return result
+
+
+## Groups points into the boxes of the pieces they belong to: pieces are at least `gap` apart.
+static func _pieces(points: PackedVector3Array, gap := 0.35) -> Array[AABB]:
+	var boxes: Array[AABB] = []
+	for p in points:
+		var found := false
+		for i in range(boxes.size() - 1, -1, -1):
+			if boxes[i].grow(gap).has_point(p):
+				boxes[i] = boxes[i].expand(p)
+				found = true
+				break
+		if not found:
+			boxes.append(AABB(p, Vector3.ZERO))
+	return boxes
+
+
+func _update_lanterns(exposure: float) -> void:
+	# At 3 m the light is a third of its energy (omni_attenuation 1)
+	var energy := minf(lantern_intensity / 9.0 * exposure, lantern_pool_max_display) * 3.0 * night
+	for i in range(_lanterns.size() - 1, -1, -1):
+		var light := _lanterns[i]
+		if not is_instance_valid(light):
+			_lanterns.remove_at(i)
+			continue
+		light.visible = energy > 0.0
+		light.light_energy = energy
+
+
 # --- Windows ------------------------------------------------------------------------------
 
 func _is_window_material(m: Material) -> bool:
@@ -508,6 +617,8 @@ func _process(_delta: float) -> void:
 		for light in _lights:
 			if light.visible:
 				light.light_energy = _lamp_light_energy(exposure)
+
+	_update_lanterns(exposure)
 
 	# Windows
 	lit_fraction = window_share()
