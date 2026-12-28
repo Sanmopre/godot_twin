@@ -10,6 +10,7 @@ extends Node
 ## - Lanterns: other lamps, also those merged into the mesh of a tile (detailed districts). Their glass is a material of
 ##   lamp_surfaces that is transparent or has an emission; each piece of glass wide enough to be a lantern (not the
 ##   bulbs of a string of lights) gets an OmniLight3D of its own, which lights the walls and the street around it.
+##   A flat panel is the lamp of a tall road light: it gets a SpotLight3D that lights the road below.
 ## - Lit windows: textured materials of window_surfaces (plaster, stone, brick facades) get an additive pass
 ##   (next_pass) that lights the glass of their texture (dark, bluish texels: facades without windows have none),
 ##   a random share of windows lit by the local time of day.
@@ -64,6 +65,10 @@ const WINDOW_SHADER := preload("night_windows.gdshader")
 @export_group("Lanterns")
 ## Narrowest glass that is a lantern (m).
 @export var min_lantern_width := 0.15
+## Narrowest flat panel that is the lamp of a road light (m); its light is lamp_intensity, like that of a street lamp.
+@export var min_panel_width := 0.42
+## Brightest a white road 9 m below a road light is drawn (display units, 1 = white).
+@export var panel_pool_max_display := 0.6
 ## Luminous intensity of a lantern (cd), and how far its light reaches (m).
 @export var lantern_intensity := 400.0
 @export var lantern_range := 14.0
@@ -115,7 +120,7 @@ var _sprite_material: ShaderMaterial
 var _lamp_lit_materials := {} # instance id -> StandardMaterial3D (the lamp's light material)
 var _lights: Array[SpotLight3D] = []
 # Lights of the lanterns, children of their mesh: they move, hide and go with their tile
-var _lanterns: Array[OmniLight3D] = []
+var _lanterns: Array[Light3D] = []
 var _light_root: Node3D
 var _next_update := 0.0
 var _windows_attached := false
@@ -368,7 +373,7 @@ func _place_lights() -> void:
 
 # --- Lanterns -----------------------------------------------------------------------------
 
-# Lanterns of the meshes already looked at: Mesh instance id -> their lights' positions (local)
+# Lanterns of the meshes already looked at: Mesh instance id -> boxes of their glass (local)
 var _lantern_meshes := {}
 
 
@@ -379,26 +384,41 @@ func _add_lanterns(node: GeometryInstance3D) -> void:
 	var mesh: Mesh = instances.mesh if instances != null else (node as MeshInstance3D).mesh if node is MeshInstance3D else null
 	if mesh == null:
 		return
-	var positions := _lantern_positions(mesh, instances != null)
+	var glass := _lantern_glass(mesh, instances != null)
 	if instances == null:
-		for p in positions:
-			_add_lantern(node, p)
+		for box in glass:
+			_add_lantern(node, box.get_center(), _is_panel(box))
 	else:
-		for i in instances.instance_count if not positions.is_empty() else 0:
-			for p in positions:
-				_add_lantern(node, instances.get_instance_transform(i) * p)
+		for i in instances.instance_count if not glass.is_empty() else 0:
+			for box in glass:
+				_add_lantern(node, instances.get_instance_transform(i) * box.get_center(), _is_panel(box))
 
 
-func _add_lantern(node: Node3D, position: Vector3) -> void:
-	var light := OmniLight3D.new()
+func _is_panel(box: AABB) -> bool:
+	return box.size.y < 0.1 and Vector2(box.size.x, box.size.z).length() >= min_panel_width
+
+
+func _add_lantern(node: Node3D, position: Vector3, panel: bool) -> void:
+	var light: Light3D
+	if panel:
+		var spot := SpotLight3D.new()
+		spot.basis = Basis.looking_at(Vector3.DOWN, Vector3.BACK)
+		spot.spot_range = lamp_light_range
+		spot.spot_angle = lamp_light_angle
+		spot.spot_attenuation = 2.0 # inverse square
+		spot.spot_angle_attenuation = 0.6
+		light = spot
+	else:
+		var omni := OmniLight3D.new()
+		omni.omni_range = lantern_range
+		# Softer than the inverse square: a lantern hangs close to its wall, and in a narrow street its light also
+		# comes back from the walls
+		omni.omni_attenuation = 1.0
+		light = omni
 	light.name = "Lantern"
 	light.position = position
 	light.light_color = lamp_color
 	light.light_specular = 0.3
-	light.omni_range = lantern_range
-	# Softer than the inverse square: a lantern hangs close to its wall, and in a narrow street its light also comes
-	# back from the walls
-	light.omni_attenuation = 1.0
 	light.distance_fade_enabled = true
 	light.distance_fade_begin = lantern_distance * 2.0 / 3.0
 	light.distance_fade_length = lantern_distance / 3.0
@@ -407,12 +427,12 @@ func _add_lantern(node: Node3D, position: Vector3) -> void:
 	_lanterns.append(light)
 
 
-## Centres of the lanterns' glass in `mesh`. Instanced lamp posts that have a street lamp's light are left out.
-func _lantern_positions(mesh: Mesh, instanced: bool) -> PackedVector3Array:
+## Boxes of the lanterns' glass in `mesh`. Instanced lamp posts that have a street lamp's light are left out.
+func _lantern_glass(mesh: Mesh, instanced: bool) -> Array[AABB]:
 	var id := mesh.get_instance_id()
 	if _lantern_meshes.has(id):
 		return _lantern_meshes[id]
-	var result := PackedVector3Array()
+	var result: Array[AABB] = []
 	for s in mesh.get_surface_count():
 		var m := mesh.surface_get_material(s) as StandardMaterial3D
 		if m == null or m.has_meta(&"emissive_strength") or not str(m.get_meta(&"surface_material", "")) in lamp_surfaces:
@@ -423,38 +443,42 @@ func _lantern_positions(mesh: Mesh, instanced: bool) -> PackedVector3Array:
 		if instanced and not _lamp_model(mesh).is_empty():
 			break
 		_lamp_lit_materials[m.get_instance_id()] = m
-		for box in _pieces(mesh.surface_get_arrays(s)[Mesh.ARRAY_VERTEX]):
+		var arrays := mesh.surface_get_arrays(s)
+		for box in _pieces(arrays[Mesh.ARRAY_VERTEX], arrays[Mesh.ARRAY_INDEX]):
 			if maxf(box.size.x, box.size.z) >= min_lantern_width:
-				result.append(box.get_center())
+				result.append(box)
 	_lantern_meshes[id] = result
 	return result
 
 
-## Groups points into the boxes of the pieces they belong to: pieces are at least `gap` apart.
-static func _pieces(points: PackedVector3Array, gap := 0.35) -> Array[AABB]:
+## Groups triangles into the boxes of the pieces they belong to: pieces are at least `gap` apart.
+static func _pieces(points: PackedVector3Array, indices: Variant, gap := 0.35) -> Array[AABB]:
 	var boxes: Array[AABB] = []
-	for p in points:
+	var order: PackedInt32Array = indices if indices != null else PackedInt32Array(range(points.size()))
+	for t in range(0, order.size() - 2, 3):
+		var triangle := AABB(points[order[t]], Vector3.ZERO).expand(points[order[t + 1]]).expand(points[order[t + 2]])
 		var found := false
 		for i in range(boxes.size() - 1, -1, -1):
-			if boxes[i].grow(gap).has_point(p):
-				boxes[i] = boxes[i].expand(p)
+			if boxes[i].grow(gap).intersects(triangle):
+				boxes[i] = boxes[i].merge(triangle)
 				found = true
 				break
 		if not found:
-			boxes.append(AABB(p, Vector3.ZERO))
+			boxes.append(triangle)
 	return boxes
 
 
 func _update_lanterns(exposure: float) -> void:
 	# At 3 m the light is a third of its energy (omni_attenuation 1)
 	var energy := minf(lantern_intensity / 9.0 * exposure, lantern_pool_max_display) * 3.0 * night
+	var panel_energy := minf(lamp_intensity * exposure, panel_pool_max_display * 81.0) * night
 	for i in range(_lanterns.size() - 1, -1, -1):
 		var light := _lanterns[i]
 		if not is_instance_valid(light):
 			_lanterns.remove_at(i)
 			continue
 		light.visible = energy > 0.0
-		light.light_energy = energy
+		light.light_energy = panel_energy if light is SpotLight3D else energy
 
 
 # --- Windows ------------------------------------------------------------------------------
