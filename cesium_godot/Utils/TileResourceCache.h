@@ -5,11 +5,15 @@
 #include "CesiumUtility/IntrusivePointer.h"
 
 #if defined(CESIUM_GD_EXT)
+#include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/resource.hpp>
 using namespace godot;
+#elif defined(CESIUM_GD_MODULE)
+#include "core/io/image.h"
 #endif
 
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -73,6 +77,36 @@ public:
 		return m_images.count(image) != 0;
 	}
 
+	/// A converted image that has no texture yet, shared by the tiles being loaded that use it.
+	struct PendingImage {
+		std::once_flag once;
+		Ref<Image> image;
+	};
+	using PendingImagePtr = std::shared_ptr<PendingImage>;
+
+	/// Any thread: the conversion of an image, done once for all the tiles in flight that hold the result. Tiles that
+	/// share their pictures load together, and a copy for each of them takes gigabytes.
+	template <typename Convert>
+	PendingImagePtr pending_image(const CesiumGltf::ImageAsset* image, Convert convert) const {
+		PendingImagePtr pending;
+		{
+			std::lock_guard<std::mutex> lock(m_imagesMutex);
+			std::weak_ptr<PendingImage>& slot = m_pending[image];
+			pending = slot.lock();
+			if (pending == nullptr) {
+				pending = std::make_shared<PendingImage>();
+				slot = pending;
+			}
+			if (m_pending.size() > 1024) {
+				for (auto it = m_pending.begin(); it != m_pending.end();) {
+					it = it->second.expired() ? m_pending.erase(it) : std::next(it);
+				}
+			}
+		}
+		std::call_once(pending->once, [&] { pending->image = convert(); });
+		return pending;
+	}
+
 	size_t size() const { return m_entries.size(); }
 
 private:
@@ -85,6 +119,7 @@ private:
 
 	mutable std::mutex m_imagesMutex;
 	std::unordered_set<const CesiumGltf::ImageAsset*> m_images;
+	mutable std::unordered_map<const CesiumGltf::ImageAsset*, std::weak_ptr<PendingImage>> m_pending;
 };
 
 #endif // !TILE_RESOURCE_CACHE_H

@@ -45,6 +45,7 @@ using namespace godot;
 #include <CesiumGltfContent/GltfUtilities.h>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -258,14 +259,70 @@ Mesh::PrimitiveType godot_primitive_type(int32_t mode) {
 	}
 }
 
+/// A GPU-compressed image (KTX2, transcoded by the reader to a format this GPU has: see Cesium3DTileset's
+/// ktx2TranscodeTargets) as a Godot Image. It keeps its own mipmaps: compressed ones cannot be generated here.
+Ref<Image> compressed_godot_image(const ImageAsset& asset) {
+	Image::Format format;
+	int64_t blockBytes = 16;
+	switch (asset.compressedPixelFormat) {
+		case GpuCompressedPixelFormat::BC1_RGB:
+			format = Image::FORMAT_DXT1;
+			blockBytes = 8;
+			break;
+		case GpuCompressedPixelFormat::BC3_RGBA:
+			format = Image::FORMAT_DXT5;
+			break;
+		case GpuCompressedPixelFormat::BC7_RGBA:
+			format = Image::FORMAT_BPTC_RGBA;
+			break;
+		case GpuCompressedPixelFormat::ETC2_RGBA:
+			format = Image::FORMAT_ETC2_RGBA8;
+			break;
+		case GpuCompressedPixelFormat::ASTC_4x4_RGBA:
+			format = Image::FORMAT_ASTC_4x4;
+			break;
+		default:
+			ERR_PRINT("[3D Tiles] unsupported GPU-compressed tile texture format");
+			return Ref<Image>();
+	}
+	auto mipBytes = [&](int32_t level) {
+		const int64_t w = std::max(1, asset.width >> level);
+		const int64_t h = std::max(1, asset.height >> level);
+		return ((w + 3) / 4) * ((h + 3) / 4) * blockBytes;
+	};
+	// Godot wants the whole chain down to 1 x 1, or no mipmaps at all
+	int32_t levels = 1;
+	while ((asset.width >> levels) > 0 || (asset.height >> levels) > 0) {
+		++levels;
+	}
+	const bool chain = levels > 1 && static_cast<int32_t>(asset.mipPositions.size()) >= levels;
+	const int32_t used = chain ? levels : 1;
+	int64_t total = 0;
+	for (int32_t i = 0; i < used; ++i) {
+		total += mipBytes(i);
+	}
+	PackedByteArray bytes;
+	bytes.resize(total);
+	uint8_t* out = bytes.ptrw();
+	for (int32_t i = 0; i < used; ++i) {
+		const size_t offset = asset.mipPositions.empty() ? 0 : asset.mipPositions[i].byteOffset;
+		const size_t size = static_cast<size_t>(mipBytes(i));
+		if (offset + size > asset.pixelData.size()) {
+			return Ref<Image>();
+		}
+		memcpy(out, asset.pixelData.data() + offset, size);
+		out += size;
+	}
+	return Image::create_from_data(asset.width, asset.height, chain, format, bytes);
+}
+
 /// Converts a decoded glTF image into a Godot Image with mipmaps (CPU only).
 Ref<Image> to_godot_image(const ImageAsset& asset) {
 	if (asset.width <= 0 || asset.height <= 0 || asset.pixelData.empty()) {
 		return Ref<Image>();
 	}
 	if (asset.compressedPixelFormat != GpuCompressedPixelFormat::NONE) {
-		ERR_PRINT("[3D Tiles] GPU-compressed tile textures are not supported yet");
-		return Ref<Image>();
+		return compressed_godot_image(asset);
 	}
 	Image::Format format;
 	if (asset.bytesPerChannel != 1) {
@@ -339,6 +396,18 @@ TileMaterialData extract_material(const Model& model, const CesiumGltf::Material
 		if (pbr.baseColorTexture.has_value()) {
 			result.baseColorImage = useImage(image_index_for_texture(model, pbr.baseColorTexture->index, &result.baseColorRepeat));
 		}
+		if (pbr.metallicRoughnessTexture.has_value()) {
+			result.ormImage = useImage(image_index_for_texture(model, pbr.metallicRoughnessTexture->index, nullptr));
+		}
+	}
+	// The other textures are sampled with the base colour's UVs (TEXCOORD_0) and wrap mode
+	if (material.normalTexture.has_value() && material.normalTexture->texCoord == 0) {
+		result.normalImage = useImage(image_index_for_texture(model, material.normalTexture->index, nullptr));
+		result.normalScale = static_cast<float>(material.normalTexture->scale);
+	}
+	if (material.occlusionTexture.has_value() && material.occlusionTexture->texCoord == 0) {
+		result.occlusionImage = useImage(image_index_for_texture(model, material.occlusionTexture->index, nullptr));
+		result.occlusionStrength = static_cast<float>(material.occlusionTexture->strength);
 	}
 	if (material.emissiveFactor.size() >= 3) {
 		result.emissive = Color(material.emissiveFactor[0], material.emissiveFactor[1], material.emissiveFactor[2]).linear_to_srgb();
@@ -362,6 +431,8 @@ TileMaterialData extract_material(const Model& model, const CesiumGltf::Material
 	result.doubleSided = material.doubleSided;
 	auto waterIt = material.extras.find("water");
 	result.water = waterIt != material.extras.end() && waterIt->second.isBool() && waterIt->second.getBool();
+	auto rayOnlyIt = material.extras.find("ray_only");
+	result.rayOnly = rayOnlyIt != material.extras.end() && rayOnlyIt->second.isBool() && rayOnlyIt->second.getBool();
 	auto shadowIt = material.extras.find("cast_shadows");
 	result.castShadows = shadowIt != material.extras.end() && shadowIt->second.isBool() ? shadowIt->second.getBool() : !result.water;
 	auto lightIt = material.extras.find("light");
@@ -381,7 +452,7 @@ TileMaterialData extract_material(const Model& model, const CesiumGltf::Material
 	return result;
 }
 
-Ref<StandardMaterial3D> create_material(const TileMaterialData& data, bool useVertexColors, const std::vector<Ref<ImageTexture>>& textures) {
+Ref<StandardMaterial3D> create_material(const TileMaterialData& data, bool useVertexColors, bool useNormalMap, const std::vector<Ref<ImageTexture>>& textures) {
 	Ref<StandardMaterial3D> material;
 	material.instantiate();
 	material->set_albedo(data.albedo);
@@ -398,12 +469,35 @@ Ref<StandardMaterial3D> create_material(const TileMaterialData& data, bool useVe
 	if (albedoTexture.is_valid()) {
 		material->set_texture(BaseMaterial3D::TEXTURE_ALBEDO, albedoTexture);
 	}
+	Ref<ImageTexture> ormTexture = textureAt(data.ormImage);
+	if (ormTexture.is_valid()) {
+		material->set_texture(BaseMaterial3D::TEXTURE_ROUGHNESS, ormTexture);
+		material->set_roughness_texture_channel(BaseMaterial3D::TEXTURE_CHANNEL_GREEN);
+		if (data.metallic > 0.0f) {
+			material->set_texture(BaseMaterial3D::TEXTURE_METALLIC, ormTexture);
+			material->set_metallic_texture_channel(BaseMaterial3D::TEXTURE_CHANNEL_BLUE);
+		}
+	}
+	Ref<ImageTexture> occlusionTexture = textureAt(data.occlusionImage);
+	if (occlusionTexture.is_valid() && data.occlusionStrength > 0.0f) {
+		material->set_feature(BaseMaterial3D::FEATURE_AMBIENT_OCCLUSION, true);
+		material->set_texture(BaseMaterial3D::TEXTURE_AMBIENT_OCCLUSION, occlusionTexture);
+		material->set_ao_texture_channel(BaseMaterial3D::TEXTURE_CHANNEL_RED);
+	}
+	Ref<ImageTexture> normalTexture = textureAt(data.normalImage);
+	if (useNormalMap && normalTexture.is_valid()) {
+		material->set_feature(BaseMaterial3D::FEATURE_NORMAL_MAPPING, true);
+		material->set_texture(BaseMaterial3D::TEXTURE_NORMAL, normalTexture);
+		material->set_normal_scale(data.normalScale);
+	}
 	Ref<ImageTexture> emissiveTexture = textureAt(data.emissiveImage);
 	if (data.emissive != Color(0, 0, 0, 1) || emissiveTexture.is_valid()) {
 		material->set_feature(BaseMaterial3D::FEATURE_EMISSION, true);
 		material->set_emission(data.emissive);
 		material->set_emission_energy_multiplier(data.emissiveStrength);
 		if (emissiveTexture.is_valid()) {
+			// glTF: factor x texture. Godot adds them by default, which turns every lit picture nearly white
+			material->set_emission_operator(BaseMaterial3D::EMISSION_OP_MULTIPLY);
 			material->set_texture(BaseMaterial3D::TEXTURE_EMISSION, emissiveTexture);
 		}
 	}
@@ -508,6 +602,17 @@ void bake_primitive(const Model& model, const MeshPrimitive& primitive, const gl
 		}
 	}
 	const bool hasColors = !colors.empty();
+	std::optional<AccessorView<AccessorTypes::VEC4<float>>> tangents;
+	auto tangentIt = primitive.attributes.find("TANGENT");
+	if (hasNormals && tangentIt != primitive.attributes.end()) {
+		if (const Accessor* accessor = Model::getSafe(&model.accessors, tangentIt->second)) {
+			tangents.emplace(model, *accessor);
+			if (tangents->status() != AccessorViewStatus::Valid || tangents->size() != vertexCount) {
+				tangents.reset();
+			}
+		}
+	}
+	const bool hasTangents = tangents.has_value();
 
 	const Mesh::PrimitiveType primitiveType = godot_primitive_type(primitive.mode);
 	const int32_t materialIndex = primitive.material >= 0 && primitive.material < static_cast<int32_t>(model.materials.size()) ? primitive.material : -1;
@@ -516,7 +621,7 @@ void bake_primitive(const Model& model, const MeshPrimitive& primitive, const gl
 	TileSurfaceData* surface = nullptr;
 	for (TileSurfaceData& s : surfaces) {
 		if (s.materialIndex == materialIndex && s.primitiveType == primitiveType && s.hasNormals == hasNormals &&
-				s.hasUv0 == hasUv0 && s.hasUv1 == hasUv1 && s.hasColors == hasColors) {
+				s.hasUv0 == hasUv0 && s.hasUv1 == hasUv1 && s.hasColors == hasColors && s.hasTangents == hasTangents) {
 			surface = &s;
 			break;
 		}
@@ -529,6 +634,7 @@ void bake_primitive(const Model& model, const MeshPrimitive& primitive, const gl
 		s.hasUv0 = hasUv0;
 		s.hasUv1 = hasUv1;
 		s.hasColors = hasColors;
+		s.hasTangents = hasTangents;
 		surface = &s;
 	}
 
@@ -553,6 +659,20 @@ void bake_primitive(const Model& model, const MeshPrimitive& primitive, const gl
 			const double len = glm::length(normal);
 			normal = len > 0.0 ? normal / len : glm::dvec3(0.0, 0.0, 1.0);
 			outNormals[i] = Vector3(normal.x, normal.y, normal.z);
+		}
+	}
+	if (hasTangents) {
+		surface->tangents.resize((baseVertex + vertexCount) * 4);
+		float* outTangents = surface->tangents.ptrw() + baseVertex * 4;
+		for (int64_t i = 0; i < vertexCount; ++i) {
+			const auto& t = (*tangents)[i].value;
+			glm::dvec3 tangent = linear * glm::dvec3(t[0], t[1], t[2]);
+			const double len = glm::length(tangent);
+			tangent = len > 0.0 ? tangent / len : glm::dvec3(1.0, 0.0, 0.0);
+			outTangents[4 * i] = static_cast<float>(tangent.x);
+			outTangents[4 * i + 1] = static_cast<float>(tangent.y);
+			outTangents[4 * i + 2] = static_cast<float>(tangent.z);
+			outTangents[4 * i + 3] = mirrored ? -t[3] : t[3];
 		}
 	}
 	auto appendUvs = [&](const TexCoordAccessorType& view, PackedVector2Array& out) {
@@ -594,6 +714,59 @@ void bake_primitive(const Model& model, const MeshPrimitive& primitive, const gl
 		for (size_t i = 0; i < indices.size(); ++i) {
 			outIndices[i] = offset + static_cast<int32_t>(indices[i]);
 		}
+	}
+}
+
+/// Tangents for the surfaces that have a normal map but came without them. Per vertex: the area-weighted direction of
+/// +u over the triangles around it, made perpendicular to the normal; w is the sign that makes cross(normal, tangent) * w
+/// point towards image up (-v), the glTF (MikkTSpace) convention for normal maps.
+void add_missing_tangents(const std::vector<TileMaterialData>& materials, std::vector<TileSurfaceData>& surfaces) {
+	for (TileSurfaceData& surface : surfaces) {
+		const bool mapped = surface.materialIndex >= 0 && surface.materialIndex < static_cast<int32_t>(materials.size()) &&
+				materials[surface.materialIndex].normalImage >= 0;
+		if (!mapped || surface.hasTangents || !surface.hasNormals || !surface.hasUv0 || surface.lightSprites || surface.rayOnly ||
+				surface.primitiveType != Mesh::PRIMITIVE_TRIANGLES) {
+			continue;
+		}
+		const int64_t n = surface.vertices.size();
+		const Vector3* v = surface.vertices.ptr();
+		const Vector3* normals = surface.normals.ptr();
+		const Vector2* uv = surface.uv0.ptr();
+		const int32_t* idx = surface.indices.ptr();
+		std::vector<Vector3> alongU(n), alongV(n);
+		for (int64_t i = 0; i + 2 < surface.indices.size(); i += 3) {
+			const int32_t a = idx[i], b = idx[i + 1], c = idx[i + 2];
+			const Vector3 e1 = v[b] - v[a], e2 = v[c] - v[a];
+			const Vector2 d1 = uv[b] - uv[a], d2 = uv[c] - uv[a];
+			const double det = double(d1.x) * d2.y - double(d2.x) * d1.y;
+			if (std::abs(det) < 1.0e-12) {
+				continue;
+			}
+			// The direction of u is needed, not its scale: weighted by the triangle's area, whatever the texture density
+			const real_t sign = det < 0.0 ? -1.0f : 1.0f;
+			const real_t area = e1.cross(e2).length();
+			const Vector3 t = ((e1 * d2.y - e2 * d1.y) * sign).normalized() * area;
+			const Vector3 w = ((e2 * d1.x - e1 * d2.x) * sign).normalized() * area;
+			for (int32_t k : { a, b, c }) {
+				alongU[k] += t;
+				alongV[k] += w;
+			}
+		}
+		surface.tangents.resize(n * 4);
+		float* out = surface.tangents.ptrw();
+		for (int64_t i = 0; i < n; ++i) {
+			const Vector3& normal = normals[i];
+			Vector3 t = alongU[i] - normal * normal.dot(alongU[i]);
+			if (t.length_squared() < 1.0e-16f) { // no usable UVs here: any direction in the surface
+				t = normal.cross(std::abs(normal.x) < 0.9f ? Vector3(1, 0, 0) : Vector3(0, 1, 0));
+			}
+			t.normalize();
+			out[4 * i] = t.x;
+			out[4 * i + 1] = t.y;
+			out[4 * i + 2] = t.z;
+			out[4 * i + 3] = normal.cross(t).dot(alongV[i]) > 0.0f ? -1.0f : 1.0f;
+		}
+		surface.hasTangents = true;
 	}
 }
 
@@ -669,6 +842,9 @@ std::string geometry_hash_key(const std::vector<TileSurfaceData>& surfaces) {
 		hash_value(hash, flags);
 		hash_array(hash, s.vertices);
 		hash_array(hash, s.normals);
+		if (s.hasTangents) {
+			hash_array(hash, s.tangents);
+		}
 		hash_array(hash, s.uv0);
 		hash_array(hash, s.uv1);
 		hash_array(hash, s.colors);
@@ -892,8 +1068,11 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 			continue;
 		}
 		data->imageAssets[i] = image.pAsset;
-		if (options.cache == nullptr || !options.cache->is_image_cached(image.pAsset.get())) {
+		if (options.cache == nullptr) {
 			data->images[i] = to_godot_image(*image.pAsset);
+		} else if (!options.cache->is_image_cached(image.pAsset.get())) {
+			data->pendingImages.push_back(options.cache->pending_image(image.pAsset.get(), [&] { return to_godot_image(*image.pAsset); }));
+			data->images[i] = data->pendingImages.back()->image;
 		}
 	}
 
@@ -902,9 +1081,16 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 		bake_primitive(model, *p.primitive, toAnchor * p.transform, data->surfaces, indices);
 	}
 
+	for (TileSurfaceData& surface : data->surfaces) {
+		surface.rayOnly = surface.materialIndex >= 0 && data->materials[surface.materialIndex].rayOnly;
+	}
+	add_missing_tangents(data->materials, data->surfaces);
+
 	if (options.lightSprites) {
 		add_light_sprites(data->materials, data->surfaces);
 	}
+	// The surfaces that are only for rays go last: a ray hit names the drawn surface by its number
+	std::stable_partition(data->surfaces.begin(), data->surfaces.end(), [](const TileSurfaceData& s) { return !s.rayOnly; });
 
 	if (options.rayData) {
 		data->rayData = TileRayData::build(data->surfaces);
@@ -955,6 +1141,7 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 		for (const MeshPrimitive& primitive : n.mesh->primitives) {
 			bake_primitive(model, primitive, glm::dmat4(1.0), prototype.surfaces, indices);
 		}
+		add_missing_tangents(data->materials, prototype.surfaces);
 		if (prototype.surfaces.empty()) {
 			prototypeOf[n.mesh] = -1;
 			continue;
@@ -1129,7 +1316,7 @@ public:
 	SharedResources(const TileBuildData& data, const TileMaterialOptions& options, TileResourceCache& cache, std::vector<std::string>& keys) :
 			m_data(data), m_options(options), m_cache(cache), m_keys(keys), m_textures(data.images.size()), m_texturesDone(data.images.size(), false) {}
 
-	Ref<Material> material(int32_t materialIndex, bool hasColors, bool hasNormals, Mesh::PrimitiveType primitiveType) {
+	Ref<Material> material(int32_t materialIndex, bool hasColors, bool hasNormals, bool hasTangents, Mesh::PrimitiveType primitiveType) {
 		TileMaterialData materialData = materialIndex >= 0 && materialIndex < static_cast<int32_t>(m_data.materials.size())
 				? m_data.materials[materialIndex]
 				: TileMaterialData();
@@ -1145,13 +1332,19 @@ public:
 		// Every texture the material uses is acquired with it, so a cached material
 		// never outlives the images its key refers to.
 		texture(materialData.baseColorImage);
+		texture(materialData.ormImage);
+		texture(materialData.occlusionImage);
+		const bool normalMap = hasTangents && materialData.normalImage >= 0;
+		if (normalMap) {
+			texture(materialData.normalImage);
+		}
 		texture(materialData.emissiveImage);
 		texture(materialData.classImage);
 
-		const std::string key = material_key(materialData, hasColors, forceUnshaded);
+		const std::string key = material_key(materialData, hasColors, normalMap, forceUnshaded);
 		Ref<StandardMaterial3D> material = m_cache.acquire(key);
 		if (material.is_null()) {
-			material = create_material(materialData, hasColors, m_textures);
+			material = create_material(materialData, hasColors, normalMap, m_textures);
 			if (forceUnshaded) {
 				material->set_shading_mode(BaseMaterial3D::SHADING_MODE_UNSHADED);
 			}
@@ -1182,7 +1375,7 @@ public:
 		const TileMaterialData materialData = materialIndex >= 0 && materialIndex < static_cast<int32_t>(m_data.materials.size())
 				? m_data.materials[materialIndex]
 				: TileMaterialData();
-		const std::string key = "light_sprite|" + material_key(materialData, false, false);
+		const std::string key = "light_sprite|" + material_key(materialData, false, false, false);
 		Ref<ShaderMaterial> material = m_cache.acquire(key);
 		if (material.is_null()) {
 			material.instantiate();
@@ -1200,7 +1393,7 @@ public:
 		return material;
 	}
 
-	std::string material_key(const TileMaterialData& m, bool hasColors, bool forceUnshaded) const {
+	std::string material_key(const TileMaterialData& m, bool hasColors, bool normalMap, bool forceUnshaded) const {
 		std::string key = "mat:";
 		auto append = [&](const auto& value) {
 			key.append(reinterpret_cast<const char*>(&value), sizeof(value));
@@ -1211,6 +1404,11 @@ public:
 		append(m.metallic);
 		append(m.roughness);
 		append(m.emissive);
+		append(image_identity(m.ormImage));
+		append(image_identity(m.occlusionImage));
+		append(m.occlusionStrength);
+		append(normalMap ? image_identity(m.normalImage) : nullptr);
+		append(normalMap ? m.normalScale : 1.0f);
 		append(image_identity(m.emissiveImage));
 		append(m.emissiveStrength);
 		append(m.light);
@@ -1271,6 +1469,9 @@ Array surface_arrays(const TileSurfaceData& surface) {
 	if (surface.hasNormals) {
 		arrays[Mesh::ARRAY_NORMAL] = surface.normals;
 	}
+	if (surface.hasTangents) {
+		arrays[Mesh::ARRAY_TANGENT] = surface.tangents;
+	}
 	if (surface.hasUv0) {
 		arrays[Mesh::ARRAY_TEX_UV] = surface.uv0;
 	}
@@ -1287,6 +1488,9 @@ Array surface_arrays(const TileSurfaceData& surface) {
 
 bool CesiumGDModelLoader::tile_mesh_casts_shadows(const TileBuildData& data) {
 	for (const TileSurfaceData& surface : data.surfaces) {
+		if (surface.rayOnly) {
+			continue;
+		}
 		const int32_t m = surface.materialIndex;
 		if (m < 0 || m >= static_cast<int32_t>(data.materials.size()) || data.materials[m].castShadows) {
 			return true;
@@ -1301,7 +1505,7 @@ std::vector<Ref<ArrayMesh>> CesiumGDModelLoader::create_tile_meshes(const TileBu
 
 	Ref<ArrayMesh> mesh;
 	for (const TileSurfaceData& surface : data.surfaces) {
-		if (surface.vertices.is_empty() || surface.indices.is_empty()) {
+		if (surface.vertices.is_empty() || surface.indices.is_empty() || surface.rayOnly) {
 			continue;
 		}
 		if (mesh.is_null() || mesh->get_surface_count() >= MAX_SURFACES_PER_MESH) {
@@ -1311,7 +1515,7 @@ std::vector<Ref<ArrayMesh>> CesiumGDModelLoader::create_tile_meshes(const TileBu
 		mesh->add_surface_from_arrays(surface.primitiveType, surface_arrays(surface));
 		mesh->surface_set_material(mesh->get_surface_count() - 1, surface.lightSprites
 						? shared.light_sprite_material(surface.materialIndex)
-						: shared.material(surface.materialIndex, surface.hasColors, surface.hasNormals, surface.primitiveType));
+						: shared.material(surface.materialIndex, surface.hasColors, surface.hasNormals, surface.hasTangents, surface.primitiveType));
 	}
 	return meshes;
 }
@@ -1334,7 +1538,7 @@ std::vector<Ref<MultiMesh>> CesiumGDModelLoader::create_instanced_multimeshes(co
 			if (surface.vertices.is_empty() || surface.indices.is_empty()) {
 				continue;
 			}
-			Ref<Material> material = shared.material(surface.materialIndex, surface.hasColors, surface.hasNormals, surface.primitiveType);
+			Ref<Material> material = shared.material(surface.materialIndex, surface.hasColors, surface.hasNormals, surface.hasTangents, surface.primitiveType);
 			materials.push_back(material);
 			key += "|" + hex(static_cast<uint64_t>(material->get_instance_id()));
 		}

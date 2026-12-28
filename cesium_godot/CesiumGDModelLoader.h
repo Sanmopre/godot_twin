@@ -21,6 +21,7 @@ class MeshInstance3D;
 //Do not trust the compiler to delete this, we'll need it if REAL_T is double
 #include "Utils/CesiumMathUtils.h"
 #include "Utils/TileRayData.h"
+#include "Utils/TileResourceCache.h"
 #include <memory>
 #include "CesiumGltf/Model.h"
 #include <CesiumGltfReader/GltfReader.h>
@@ -38,7 +39,6 @@ class MeshInstance3D;
 #include <string>
 #include <vector>
 
-class TileResourceCache;
 
 /// One Godot surface: every glTF primitive (and GPU instance) that shares a
 /// material and vertex layout, baked into tile-local coordinates.
@@ -49,8 +49,12 @@ struct TileSurfaceData {
 	bool hasUv0 = false;
 	bool hasUv1 = false;
 	bool hasColors = false;
+	/// Tangents (xyzw, w = the binormal's sign, as glTF and Godot have them): read from the glTF, or computed for the
+	/// surfaces whose material has a normal map (add_missing_tangents).
+	bool hasTangents = false;
 	PackedVector3Array vertices;
 	PackedVector3Array normals;
+	PackedFloat32Array tangents;
 	PackedVector2Array uv0;
 	PackedVector2Array uv1;
 	PackedColorArray colors;
@@ -58,6 +62,9 @@ struct TileSurfaceData {
 	/// Light sprites (TileBuildOptions::lightSprites): a camera-facing quad per lamp of a light material, all four
 	/// vertices at the lamp's centre, UV = the corner (0..1), UV2.x = the lamp's radius (m).
 	bool lightSprites = false;
+	/// glTF material extras.ray_only: part of the ray and collision data, never drawn. A simple stand-in for detail
+	/// that is drawn instanced, which has no ray data of its own (window panes in front of the rooms of a building).
+	bool rayOnly = false;
 };
 
 /// Material parameters extracted from glTF (plain data, no GPU resources).
@@ -67,12 +74,19 @@ struct TileMaterialData {
 	bool baseColorRepeat = true;
 	float metallic = 0.0f;
 	float roughness = 1.0f;
+	/// metallicRoughnessTexture (G = roughness, B = metallic), occlusionTexture (R; often the same image), normalTexture
+	int32_t ormImage = -1;
+	int32_t occlusionImage = -1;
+	float occlusionStrength = 1.0f;
+	int32_t normalImage = -1;
+	float normalScale = 1.0f;
 	Color emissive = Color(0, 0, 0, 1);
 	int32_t emissiveImage = -1;
 	bool unlit = false;
 	int32_t alphaMode = 0; // 0 opaque, 1 mask, 2 blend
 	float alphaCutoff = 0.5f;
 	bool doubleSided = false;
+	bool rayOnly = false; // glTF material extras.ray_only == true (see TileSurfaceData::rayOnly)
 	bool water = false; // glTF material extras.water == true
 	/// glTF material extras.cast_shadows (default true; false for water). Flat surfaces draped on the
 	/// terrain (roads, water) gain nothing from casting shadows and cost a draw per shadow cascade.
@@ -137,6 +151,8 @@ struct TileBuildData {
 	/// Indexed like the glTF images (null if unused). Also null when the image
 	/// already had a shared texture when the tile was built.
 	std::vector<Ref<Image>> images;
+	/// Keeps the converted images shared with the other tiles in flight.
+	std::vector<TileResourceCache::PendingImagePtr> pendingImages;
 	/// The decoded source of each used image (indexed like images). Images shared by
 	/// several tiles (external files) are the same asset, so this is the texture's
 	/// identity in the cache.
