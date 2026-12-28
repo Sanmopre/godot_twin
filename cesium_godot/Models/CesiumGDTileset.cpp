@@ -31,6 +31,8 @@
 #include "Cesium3DTilesSelection/TileContent.h"
 #include "CesiumGDTileset.h"
 #include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/classes/rendering_server.hpp>
+#include <CesiumGltf/Ktx2TranscodeTargets.h>
 #include <godot_cpp/classes/standard_material3d.hpp>
 #include <godot_cpp/classes/shader_material.hpp>
 #include "../CesiumGDModelLoader.h"
@@ -213,9 +215,6 @@ Cesium3DTileset::Cesium3DTileset()
 	this->m_tilesetConfig->options.tileCacheUnloadTimeLimit = LOADING_LIMIT_SECONDS;
 	// Bake KHR_texture_transform into the UVs (the material code ignores it)
 	this->m_tilesetConfig->contentOptions.applyTextureTransform = true;
-	// The texture loader only handles uncompressed pixels: KTX2 textures are
-	// transcoded to RGBA8 (the default targets) until compressed formats are mapped.
-
 	this->m_tilesetConfig->options.loadErrorCallback = [=](const Cesium3DTilesSelection::TilesetLoadFailureDetails& failData) {
 		ERR_PRINT(String("Failed to load a given tileset, error: ") + failData.message.c_str());
 	};
@@ -471,6 +470,10 @@ Dictionary Cesium3DTileset::raycast(const Vector3& from, const Vector3& to, cons
 	const Basis normalBasis = tile->get_global_transform().basis.inverse().transposed();
 	int32_t localSurface = -1;
 	MeshInstance3D* node = tile->surface_node(best.surface, localSurface);
+	// A surface that exists only for rays (glTF material extras.ray_only) has no drawn surface to name
+	if (node != nullptr && (node->get_mesh().is_null() || localSurface >= node->get_mesh()->get_surface_count())) {
+		localSurface = -1;
+	}
 	result["position"] = from + (to - from) * best.t;
 	result["normal"] = normalBasis.xform(best.normal).normalized();
 	result["node"] = node;
@@ -790,6 +793,16 @@ void Cesium3DTileset::load_tileset()
 	//Get the options to read the tileset and then load it into memory
 	Cesium3DTilesSelection::TilesetOptions options = this->m_tilesetConfig->options;
 	options.contentOptions = this->m_tilesetConfig->contentOptions;
+	// KTX2 textures stay compressed in video memory, in a format of this GPU (a quarter of RGBA8 or less). Without one
+	// of them (or without a rendering server, headless) they are decoded to RGBA8.
+	if (RenderingServer* rendering = RenderingServer::get_singleton()) {
+		CesiumGltf::SupportedGpuCompressedPixelFormats formats;
+		formats.BC1_RGB = formats.BC3_RGBA = rendering->has_os_feature("s3tc");
+		formats.BC7_RGBA = rendering->has_os_feature("bptc");
+		formats.ETC2_RGBA = rendering->has_os_feature("etc2");
+		formats.ASTC_4x4_RGBA = rendering->has_os_feature("astc");
+		options.contentOptions.ktx2TranscodeTargets = CesiumGltf::Ktx2TranscodeTargets(formats, true);
+	}
 
 	// Accepts res://, user://, file:// and absolute paths
 	const String url = GodotFileAssetAccessor::normalize_local_url(this->m_url);
