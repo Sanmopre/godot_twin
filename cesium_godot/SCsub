@@ -20,7 +20,11 @@ def load_cesium_module(p_includePaths: list[str], moduleName: str, loadSources=F
 env.Append(CPPDEFINES=[("_HAS_EXCEPTIONS", 1)])
 if os.name == cesium_build_utils.OS_WIN:
     env.Append(CXXFLAGS=["/EHsc"])
-env.Append(CPPDEFINES=["SPDLOG_NO_EXCEPTIONS",
+# The spdlog that cesium-native links is a compiled library, with fmt apart; without these two its headers would bring
+# the functions once more, which MSVC refuses to link
+env.Append(CPPDEFINES=["SPDLOG_COMPILED_LIB",
+                       "SPDLOG_FMT_EXTERNAL",
+                       "SPDLOG_NO_EXCEPTIONS",
                        "LIBASYNC_NO_EXCEPTIONS"])
 
 includePaths = []

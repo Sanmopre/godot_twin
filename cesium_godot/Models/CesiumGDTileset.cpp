@@ -22,9 +22,7 @@
 #include <chrono>
 #include <cstdint>
 #include <type_traits>
-#define SPDLOG_COMPILED_LIB
 #include "Models/CesiumGlobe.h"
-#define SPDLOG_FMT_EXTERNAL
 
 #include "missing_functions.hpp"
 #include "Cesium3DTilesSelection/Tile.h"
