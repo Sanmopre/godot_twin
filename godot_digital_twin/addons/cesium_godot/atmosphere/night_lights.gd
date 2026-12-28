@@ -68,7 +68,7 @@ const WINDOW_SHADER := preload("night_windows.gdshader")
 ## Narrowest flat panel that is the lamp of a road light (m); its light is lamp_intensity, like that of a street lamp.
 @export var min_panel_width := 0.42
 ## Brightest a white road 9 m below a road light is drawn (display units, 1 = white): over 1, because asphalt is dark.
-@export var panel_pool_max_display := 2.0
+@export var panel_pool_max_display := 1.2
 ## Luminous intensity of a lantern (cd), and how far its light reaches (m).
 @export var lantern_intensity := 400.0
 @export var lantern_range := 14.0
@@ -373,7 +373,7 @@ func _place_lights() -> void:
 
 # --- Lanterns -----------------------------------------------------------------------------
 
-# Lanterns of the meshes already looked at: Mesh instance id -> boxes of their glass (local)
+# Lanterns of the meshes already looked at: Mesh instance id -> [centre (local), whether it is a panel] of each
 var _lantern_meshes := {}
 
 
@@ -384,25 +384,28 @@ func _add_lanterns(node: GeometryInstance3D) -> void:
 	var mesh: Mesh = instances.mesh if instances != null else (node as MeshInstance3D).mesh if node is MeshInstance3D else null
 	if mesh == null:
 		return
-	var glass := _lantern_glass(mesh, instances != null)
-	if instances == null:
-		for box in glass:
-			_add_lantern(node, box.get_center(), _is_panel(box))
-	else:
-		for i in instances.instance_count if not glass.is_empty() else 0:
-			for box in glass:
-				_add_lantern(node, instances.get_instance_transform(i) * box.get_center(), _is_panel(box))
+	if instances != null and instances.instance_count == 0:
+		return
+	# The mesh of a tile may be stored in Earth-centred axes: which way is up in it
+	var first := instances.get_instance_transform(0).basis if instances != null else Basis.IDENTITY
+	var up := ((node.global_basis * first).inverse() * Vector3.UP).normalized()
+	for lantern in _mesh_lanterns(mesh, instances != null, up):
+		if instances == null:
+			_add_lantern(node, Transform3D(_looking_down(up), lantern[0]), lantern[1])
+		else:
+			for i in instances.instance_count:
+				var at := instances.get_instance_transform(i)
+				_add_lantern(node, Transform3D((at.basis * _looking_down(up)).orthonormalized(), at * lantern[0]), lantern[1])
 
 
-func _is_panel(box: AABB) -> bool:
-	return box.size.y < 0.1 and Vector2(box.size.x, box.size.z).length() >= min_panel_width
+static func _looking_down(up: Vector3) -> Basis:
+	return Basis.looking_at(-up, Vector3.RIGHT if absf(up.x) < 0.9 else Vector3.BACK)
 
 
-func _add_lantern(node: Node3D, position: Vector3, panel: bool) -> void:
+func _add_lantern(node: Node3D, at: Transform3D, panel: bool) -> void:
 	var light: Light3D
 	if panel:
 		var spot := SpotLight3D.new()
-		spot.basis = Basis.looking_at(Vector3.DOWN, Vector3.BACK)
 		spot.spot_range = lamp_light_range
 		spot.spot_angle = lamp_light_angle
 		spot.spot_attenuation = 2.0 # inverse square
@@ -416,7 +419,7 @@ func _add_lantern(node: Node3D, position: Vector3, panel: bool) -> void:
 		omni.omni_attenuation = 1.0
 		light = omni
 	light.name = "Lantern"
-	light.position = position
+	light.transform = at
 	light.light_color = lamp_color
 	light.light_specular = 0.3
 	light.distance_fade_enabled = true
@@ -427,12 +430,13 @@ func _add_lantern(node: Node3D, position: Vector3, panel: bool) -> void:
 	_lanterns.append(light)
 
 
-## Boxes of the lanterns' glass in `mesh`. Instanced lamp posts that have a street lamp's light are left out.
-func _lantern_glass(mesh: Mesh, instanced: bool) -> Array[AABB]:
+## The lanterns' glass in `mesh`. Instanced lamp posts that have a street lamp's light are left out.
+func _mesh_lanterns(mesh: Mesh, instanced: bool, up: Vector3) -> Array:
 	var id := mesh.get_instance_id()
 	if _lantern_meshes.has(id):
 		return _lantern_meshes[id]
-	var result: Array[AABB] = []
+	var result := []
+	var upright := Basis(Quaternion(up, Vector3.UP)) # turns the mesh so that Y is up
 	for s in mesh.get_surface_count():
 		var m := mesh.surface_get_material(s) as StandardMaterial3D
 		if m == null or m.has_meta(&"emissive_strength") or not str(m.get_meta(&"surface_material", "")) in lamp_surfaces:
@@ -444,9 +448,11 @@ func _lantern_glass(mesh: Mesh, instanced: bool) -> Array[AABB]:
 			break
 		_lamp_lit_materials[m.get_instance_id()] = m
 		var arrays := mesh.surface_get_arrays(s)
-		for box in _pieces(arrays[Mesh.ARRAY_VERTEX], arrays[Mesh.ARRAY_INDEX]):
+		var points: PackedVector3Array = Transform3D(upright, Vector3.ZERO) * (arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array)
+		for box in _pieces(points, arrays[Mesh.ARRAY_INDEX]):
 			if maxf(box.size.x, box.size.z) >= min_lantern_width:
-				result.append(box)
+				var panel := box.size.y < 0.1 and Vector2(box.size.x, box.size.z).length() >= min_panel_width
+				result.append([upright.inverse() * box.get_center(), panel])
 	_lantern_meshes[id] = result
 	return result
 
