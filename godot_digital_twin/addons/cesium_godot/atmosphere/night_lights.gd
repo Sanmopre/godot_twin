@@ -67,8 +67,8 @@ const WINDOW_SHADER := preload("night_windows.gdshader")
 @export var min_lantern_width := 0.15
 ## Narrowest flat panel that is the lamp of a road light (m); its light is lamp_intensity, like that of a street lamp.
 @export var min_panel_width := 0.42
-## Brightest a white road 9 m below a road light is drawn (display units, 1 = white).
-@export var panel_pool_max_display := 0.6
+## Brightest a white road 9 m below a road light is drawn (display units, 1 = white): over 1, because asphalt is dark.
+@export var panel_pool_max_display := 2.0
 ## Luminous intensity of a lantern (cd), and how far its light reaches (m).
 @export var lantern_intensity := 400.0
 @export var lantern_range := 14.0
