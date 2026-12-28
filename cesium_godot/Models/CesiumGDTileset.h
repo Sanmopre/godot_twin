@@ -20,6 +20,8 @@ using namespace godot;
 #include <memory>
 #include "Utils/TileRayData.h"
 
+class RemoteAssetAccessor;
+
 
 namespace Cesium3DTilesSelection {
 	class Tileset;
@@ -89,6 +91,17 @@ public:
 	void set_url(const String& url);
 
 	const String& get_url() const;
+
+	/// Folder for the tiles of a tileset from the web; empty: nothing is kept on disk. Read when the tileset loads.
+	void set_disk_cache_path(const String& path) { this->m_diskCachePath = path; }
+	const String& get_disk_cache_path() const { return this->m_diskCachePath; }
+	void set_disk_cache_megabytes(int64_t megabytes) { this->m_diskCacheMegabytes = megabytes; }
+	int64_t get_disk_cache_megabytes() const { return this->m_diskCacheMegabytes; }
+	void set_disk_cache_check_hours(double hours) { this->m_diskCacheCheckHours = hours; }
+	double get_disk_cache_check_hours() const { return this->m_diskCacheCheckHours; }
+
+	/// Downloads and cache of a tileset from the web; empty for a local one.
+	Dictionary get_stream_stats() const;
 
 	void set_generate_missing_normals_smooth(bool shouldGenerate);
 
@@ -191,7 +204,13 @@ private:
 
 	void load_tileset();
 
-	Cesium3DTilesSelection::TilesetExternals create_tileset_externals();
+	Cesium3DTilesSelection::TilesetExternals create_tileset_externals(const String& url);
+
+	/// Set while the tileset comes from the web.
+	std::shared_ptr<RemoteAssetAccessor> m_remoteAccessor;
+	String m_diskCachePath = "user://tile_cache";
+	int64_t m_diskCacheMegabytes = 10240;
+	double m_diskCacheCheckHours = 24.0;
 
 	/// Shows the tile's node (adds it to the tree). Returns false if the tile has no node yet.
 	bool render_tile_as_node(const Cesium3DTilesSelection::Tile& tile);

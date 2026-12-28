@@ -1,7 +1,7 @@
 # Test project
 
 A minimal Godot **4.7+** project for developing and testing the extension.
-It loads **local** tilesets only (the extension has no network, Cesium ion or editor-panel code).
+It loads a local tileset; web addresses work too (the extension has no Cesium ion or editor-panel code).
 
 ## Setup
 
@@ -28,6 +28,7 @@ It loads **local** tilesets only (the extension has no network, Cesium ion or ed
 | `tools/make_sample_tileset.py` | Regenerates the sample tileset (`--lat/--lon/--height` to move it) |
 | `tools/build_test_scenes.gd` | Regenerates the demo scenes from code |
 | `tests/smoke_local_tileset.gd` | Headless smoke test |
+| `tests/test_web_tileset.gd` | Headless test of web tilesets and their disk cache, with a server of its own |
 
 Camera controls (`CesiumDynamicCamera`): **WASD** move, **Q/E** down/up, **right mouse** look, **+/-** speed.
 
@@ -47,7 +48,7 @@ Put the path to the `tileset.json` in the tileset's `url`. Any of these work:
 - `C:/data/my_city/tileset.json` or `/home/me/my_city/tileset.json`: an absolute path, handy while developing
 - `file:///C:/data/my_city/tileset.json`
 
-Relative content URIs inside the tileset (`content.uri`, external tileset JSONs) are resolved against the `tileset.json` location. Other URLs (http/https) are rejected with an error.
+Relative content URIs inside the tileset (`content.uri`, external tileset JSONs) are resolved against the `tileset.json` location. An `http://` or `https://` address loads from a web server ([main README](../README.md#from-a-web-server)).
 
 When you copy a tileset into `res://`, Godot's importer will try to import its `.glb` files as scenes. That's harmless but slow for big tilesets. Put an empty `.gdignore` file in the tileset folder to stop it. Godot then ignores the folder, and the files are still read through `FileAccess`. For exported games, add the folder to the export preset's *non-resource files* filter (for example `tilesets/*`), because ignored files aren't packed automatically.
 
