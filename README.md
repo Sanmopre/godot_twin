@@ -1,6 +1,6 @@
 # Godot Digital Twin
 
-A Godot 4.7 GDExtension and addon for building digital twins of real places: streaming large georeferenced terrain, buildings and vegetation from local tilesets, placed on the real globe with double-precision coordinates, under a physically based sky with the real sun, moon, stars and volumetric clouds for any date, time and place.
+A Godot 4.7 GDExtension and addon for building digital twins of real places: streaming large georeferenced terrain, buildings and vegetation from tilesets on disk or on a web server, placed on the real globe with double-precision coordinates, under a physically based sky with the real sun, moon, stars and volumetric clouds for any date, time and place.
 
 ## What it does
 
@@ -119,8 +119,23 @@ Add a `CesiumGeoreference` with a `Cesium3DTileset` child, and point the tileset
 | `user://my_city/tileset.json` | Downloaded or generated at runtime |
 | `C:/data/my_city/tileset.json`, `/home/me/my_city/tileset.json` | Absolute paths |
 | `file:///C:/data/my_city/tileset.json` | `file://` URLs |
+| `https://tiles.example.org/my_city/tileset.json` | From a web server, `http://` or `https://`: see below |
 
 Relative URIs inside the tileset are resolved against the `tileset.json` location. See [`test_project/`](test_project/README.md) for a working example.
+
+### From a web server
+
+Any server that gives out files will do (nginx, object storage, or `python -m http.server` in the tileset's folder). What was downloaded is kept on disk:
+
+| Property | Default | Meaning |
+|---|---|---|
+| `disk_cache_path` | `user://tile_cache` | Folder of the cache; tilesets can share one. Empty = nothing is kept |
+| `disk_cache_megabytes` | 10240 | Its largest size; the tiles not used for longest go first. 0 = nothing is kept |
+| `disk_cache_check_hours` | 24 | Tiles younger than this are used without asking the server. 0 = always ask |
+
+Set them before the tileset loads. At every load the server is asked whether the root `tileset.json` changed (`ETag` or `Last-Modified`); if it did, every tile is checked again when it is needed. Without the server, the tiles on disk are used whatever their age, and requests for others are repeated for five minutes: cesium-native does not load a failed tile again. `get_stream_stats()` counts requests, bytes, cache hits, retries and failures.
+
+`https://name:password@host/...` logs in with basic authentication. A tileset from the web cannot load files of this computer.
 
 Instanced content (`EXT_mesh_gpu_instancing`, e.g. trees) is drawn with one shared mesh per model and a `MultiMeshInstance3D` per square cell of each tile. `instancing_mode` switches back to baking every instance into the tile mesh (`Flatten`), and `instancing_cell_size` sets the cell size (0 = one cell per model and tile). To restyle instanced content from a `set_for_each_tile_func` callback, use `tile.get_instanced_batches()`: a `material_override` on the tile does not reach it.
 

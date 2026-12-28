@@ -34,6 +34,8 @@ sources = [
     cesium_build_utils.get_root_dir() + "/Models/CesiumPropertyInfo.cpp",
     cesium_build_utils.get_root_dir() + "/Implementations/GodotFileAssetAccessor.cpp",
     cesium_build_utils.get_root_dir() + "/Implementations/GodotPrepareRenderResources.cpp",
+    cesium_build_utils.get_root_dir() + "/Implementations/RemoteAssetAccessor.cpp",
+    cesium_build_utils.get_root_dir() + "/Implementations/TileDiskCache.cpp",
     cesium_build_utils.get_root_dir() + "/CesiumGDModelLoader.cpp",
     cesium_build_utils.get_root_dir() + "/Utils/CesiumGDTextureLoader.cpp",
     cesium_build_utils.get_root_dir() + "/Utils/CesiumDebugUtils.cpp",
@@ -217,11 +219,24 @@ if (os.name == cesium_build_utils.OS_WIN):
         "absl_vlog_config_internal",
         "zlib",
         "zlibstatic-ng",
-        "libmodpbase64"
+        "libmodpbase64",
+        # curl (tilesets from the web), with Windows' own TLS, and the system libraries it uses
+        "libcurl",
+        "ws2_32",
+        "crypt32",
+        "bcrypt",
+        "secur32",
+        "advapi32",
+        "iphlpapi",
+        "normaliz",
+        "wldap32"
     ])
 elif sys.platform == cesium_build_utils.PLATFORM_MACOS:
     libraries.extend([
+        "curl",
+        "ssl",
         "crypto",
+        "z",
         "z-ng",
         "liblibmodpbase64",
         # Abseil libraries (required by s2 geometry)
@@ -320,10 +335,14 @@ elif sys.platform == cesium_build_utils.PLATFORM_MACOS:
     ])
     env.Append(LINKFLAGS=[
         "-framework", "CoreFoundation",
+        "-framework", "SystemConfiguration",
     ])
 elif (os.name == cesium_build_utils.OS_LINUX and sys.platform != cesium_build_utils.PLATFORM_MACOS):
     libraries.extend([
+        "curl",
+        "ssl",
         "crypto",
+        "z",
         "libz-ng",
         "liblibmodpbase64"
     ])

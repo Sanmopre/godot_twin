@@ -12,8 +12,8 @@ using namespace godot;
 #endif
 
 /**
- * @brief Serves local tilesets through Godot's FileAccess. There is no network
- * access: any other URL fails with a 404 and an error message.
+ * @brief Serves local tilesets through Godot's FileAccess. Any other URL fails with
+ * a 404 and an error message (tilesets from the web: RemoteAssetAccessor).
  *
  * Handled URL forms:
  *  - res:///path/to/tileset.json   (project files, also inside exported .pck)

@@ -24,9 +24,11 @@ public:
 		return *instance;
 	}
 
-	ThreadPoolTaskProcessor() {
-		const unsigned hw = std::max(2u, std::thread::hardware_concurrency());
-		const unsigned count = std::clamp(hw - 1, 2u, 16u);
+	/// As many threads as suit work that keeps the processor busy.
+	ThreadPoolTaskProcessor() :
+			ThreadPoolTaskProcessor(std::clamp(std::max(2u, std::thread::hardware_concurrency()) - 1, 2u, 16u)) {}
+
+	explicit ThreadPoolTaskProcessor(unsigned count) {
 		for (unsigned i = 0; i < count; ++i) {
 			m_workers.emplace_back([this] { this->run(); });
 			m_workers.back().detach();
