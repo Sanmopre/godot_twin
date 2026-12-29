@@ -119,6 +119,9 @@ struct TileMaterialOptions {
 	float lightEmissionScale = 1.0f;
 	/// Gets the instance ids of the light materials created, so the tileset can rescale them later.
 	std::vector<uint64_t>* lightMaterials = nullptr;
+	/// One mesh (and so one multimesh) per surface of an instanced prototype: Cesium3DTileset fades tiles through
+	/// material_override, the only override a multimesh has.
+	bool splitPrototypes = false;
 	/// The light sprites' shader (CesiumGDModelLoader::create_light_sprite_shader), held by the tileset.
 	Ref<Shader> lightSpriteShader;
 };
@@ -208,7 +211,7 @@ public:
 	/// acquiredKeys, and must be released when the tile is freed.
 	static std::vector<Ref<ArrayMesh>> create_tile_meshes(const TileBuildData& data, const TileMaterialOptions& options, TileResourceCache& cache, std::vector<std::string>& acquiredKeys);
 
-	/// Main thread: one MultiMesh per instance cell, sharing the prototype meshes
+	/// Main thread: one MultiMesh per instance cell (and surface, with splitPrototypes), sharing the prototype meshes
 	/// (cached across tiles like the textures and materials).
 	/// castShadows (optional) gets, per multimesh, whether its prototype casts shadows (see TileMaterialData::castShadows).
 	static std::vector<Ref<MultiMesh>> create_instanced_multimeshes(const TileBuildData& data, const TileMaterialOptions& options, TileResourceCache& cache, std::vector<std::string>& acquiredKeys, std::vector<bool>* castShadows = nullptr);

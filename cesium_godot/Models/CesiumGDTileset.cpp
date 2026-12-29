@@ -398,6 +398,16 @@ bool Cesium3DTileset::get_light_sprites() const
 	return this->m_lightSprites;
 }
 
+void Cesium3DTileset::set_lod_fade_seconds(double seconds)
+{
+	this->m_lodFadeSeconds = std::max(seconds, 0.0);
+}
+
+double Cesium3DTileset::get_lod_fade_seconds() const
+{
+	return this->m_lodFadeSeconds;
+}
+
 void Cesium3DTileset::set_build_ray_data(bool build)
 {
 	this->m_buildRayData = build;
@@ -420,7 +430,7 @@ void Cesium3DTileset::update_ray_targets()
 	for (int32_t i = 0; i < this->get_child_count(); ++i) {
 		// Tiles out of view are detached (despawn_tile): the children are the tiles shown now
 		Cesium3DTile* tile = Object::cast_to<Cesium3DTile>(this->get_child(i));
-		if (tile == nullptr || !tile->is_visible_in_tree() || !tile->get_ray_data()) {
+		if (tile == nullptr || !tile->is_visible_in_tree() || !tile->get_ray_data() || this->m_fader.is_fading_out(tile->get_instance_id())) {
 			continue;
 		}
 		RayTarget target;
@@ -696,11 +706,86 @@ void Cesium3DTileset::select_tiles(const std::vector<Cesium3DTilesSelection::Vie
 		}
 	}
 	std::swap(this->m_shownTiles, this->m_shownScratch);
-	for (CesiumUtility::IntrusivePointer<const Cesium3DTilesSelection::Tile> tile : updateResult.tilesFadingOut) {
-		despawn_tile(*tile);
+	if (this->m_lodFadeSeconds > 0.0) {
+		std::vector<const Cesium3DTilesSelection::Tile*> gone;
+		for (const CesiumUtility::IntrusivePointer<const Cesium3DTilesSelection::Tile>& tile : updateResult.tilesFadingOut) {
+			gone.push_back(tile.get());
+		}
+		this->fade_changes(this->m_shownScratch, gone);
+	}
+	else {
+		for (CesiumUtility::IntrusivePointer<const Cesium3DTilesSelection::Tile> tile : updateResult.tilesFadingOut) {
+			despawn_tile(*tile);
+		}
+	}
+	if (this->m_lodFadeSeconds > 0.0 || this->m_fader.count() > 0) {
+		for (Cesium3DTile* node : this->m_fader.advance(this->get_process_delta_time(), this->m_lodFadeSeconds)) {
+			if (node->get_parent() == this) {
+				this->remove_child(node);
+			}
+		}
 	}
 	this->m_frameStats.nodesMs = ms_since(start);
 	this->m_rayTargetsDirty = true;
+}
+
+void Cesium3DTileset::fade_changes(const std::unordered_set<const Cesium3DTilesSelection::Tile*>& before, const std::vector<const Cesium3DTilesSelection::Tile*>& gone) {
+	using Tile = Cesium3DTilesSelection::Tile;
+	std::unordered_set<const Tile*> added, aboveAdded, removed(gone.begin(), gone.end()), aboveRemoved;
+	for (const Tile* tile : this->m_shownTiles) {
+		if (before.count(tile) == 0) {
+			added.insert(tile);
+			for (const Tile* t = tile->getParent(); t != nullptr; t = t->getParent()) {
+				aboveAdded.insert(t);
+			}
+		}
+	}
+	for (const Tile* tile : removed) {
+		for (const Tile* t = tile->getParent(); t != nullptr; t = t->getParent()) {
+			aboveRemoved.insert(t);
+		}
+	}
+	// One level takes the place of another where a tile above or below it was shown just before
+	auto replaces = [](const Tile* tile, const std::unordered_set<const Tile*>& others, const std::unordered_set<const Tile*>& aboveOthers) {
+		if (aboveOthers.count(tile) != 0) {
+			return true;
+		}
+		for (const Tile* t = tile->getParent(); t != nullptr; t = t->getParent()) {
+			if (others.count(t) != 0) {
+				return true;
+			}
+		}
+		return false;
+	};
+	for (const Tile* tile : added) {
+		if (Cesium3DTile* node = node_of(*tile)) {
+			this->m_fader.cancel(node);
+			if (replaces(tile, removed, aboveRemoved)) {
+				this->m_fader.fade_in(node);
+			}
+		}
+	}
+	for (const Tile* tile : gone) {
+		Cesium3DTile* node = node_of(*tile);
+		if (node == nullptr || !node->is_inside_tree()) {
+			continue;
+		}
+		if (replaces(tile, added, aboveAdded)) {
+			this->m_fader.fade_out(node);
+			if (CollisionShape3D* shape = node->get_collision_shape()) {
+				shape->set_disabled(true);
+			}
+		}
+		else {
+			this->m_fader.cancel(node);
+			this->despawn_tile(*tile);
+		}
+	}
+}
+
+Cesium3DTile* Cesium3DTileset::node_of(const Cesium3DTilesSelection::Tile& tile) {
+	const Cesium3DTilesSelection::TileRenderContent* content = tile.getState() == Cesium3DTilesSelection::TileLoadState::Done ? tile.getContent().getRenderContent() : nullptr;
+	return content != nullptr ? GodotPrepareRenderResources::get_tile_node(content->getRenderResources()) : nullptr;
 }
 
 Dictionary Cesium3DTileset::get_frame_stats() const {
@@ -718,6 +803,7 @@ Dictionary Cesium3DTileset::get_frame_stats() const {
 	stats["tiles_created"] = this->m_frameStats.tilesCreated;
 	stats["load_queue"] = this->m_frameStats.loadQueue;
 	stats["tile_nodes"] = this->get_child_count();
+	stats["tiles_fading"] = static_cast<int64_t>(this->m_fader.count());
 	return stats;
 }
 
@@ -831,6 +917,7 @@ void Cesium3DTileset::load_tileset()
 		return;
 	}
 	this->m_shownTiles.clear(); // the old tileset's tiles are gone
+	this->m_fader.clear();
 	this->m_rayTargets.clear();
 	this->m_rayTargetsDirty = true;
 	this->m_activeTileset = std::make_unique<Cesium3DTilesSelection::Tileset>(
@@ -1037,6 +1124,9 @@ void Cesium3DTileset::_bind_methods()
 	ClassDB::bind_method(D_METHOD("set_light_sprites", "enabled"), &Cesium3DTileset::set_light_sprites);
 	ClassDB::bind_method(D_METHOD("get_light_sprites"), &Cesium3DTileset::get_light_sprites);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "light_sprites"), "set_light_sprites", "get_light_sprites");
+	ClassDB::bind_method(D_METHOD("set_lod_fade_seconds", "seconds"), &Cesium3DTileset::set_lod_fade_seconds);
+	ClassDB::bind_method(D_METHOD("get_lod_fade_seconds"), &Cesium3DTileset::get_lod_fade_seconds);
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lod_fade_seconds", PROPERTY_HINT_RANGE, "0,2,0.05,or_greater"), "set_lod_fade_seconds", "get_lod_fade_seconds");
 	ClassDB::bind_method(D_METHOD("set_build_ray_data", "build"), &Cesium3DTileset::set_build_ray_data);
 	ClassDB::bind_method(D_METHOD("get_build_ray_data"), &Cesium3DTileset::get_build_ray_data);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "build_ray_data"), "set_build_ray_data", "get_build_ray_data");

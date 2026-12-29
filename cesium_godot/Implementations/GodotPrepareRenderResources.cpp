@@ -87,6 +87,7 @@ void* GodotPrepareRenderResources::prepareInMainThread(Tile& tile, void* pLoadTh
 	materialOptions.waterMaterial = this->m_tileset->get_water_material();
 	materialOptions.lightEmissionScale = static_cast<float>(this->m_tileset->get_light_emission_scale());
 	materialOptions.lightMaterials = &this->m_tileset->light_materials();
+	materialOptions.splitPrototypes = this->m_tileset->get_lod_fade_seconds() > 0.0;
 	materialOptions.lightSpriteShader = this->m_tileset->light_sprite_shader();
 	auto t = std::chrono::steady_clock::now();
 	std::vector<Ref<ArrayMesh>> meshes = CesiumGDModelLoader::create_tile_meshes(*data, materialOptions, this->m_cache, resources->cacheKeys);

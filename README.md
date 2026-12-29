@@ -78,6 +78,7 @@ godot --path .            # or open test_project/project.godot in the editor
 # Headless smoke test (exit code 0 = tiles loaded and visible):
 godot --headless --path . --script res://tests/smoke_local_tileset.gd
 godot --headless --path . --script res://tests/test_multiview.gd   # multi-view cameras
+godot --headless --path . --script res://tests/test_lod_fade.gd    # soft changes between levels of detail
 godot --path . res://scenes/multiview_demo.tscn                     # multi-view demo
 ```
 
@@ -138,6 +139,8 @@ Set them before the tileset loads. At every load the server is asked whether the
 `https://name:password@host/...` logs in with basic authentication. A tileset from the web cannot load files of this computer.
 
 Instanced content (`EXT_mesh_gpu_instancing`, e.g. trees) is drawn with one shared mesh per model and a `MultiMeshInstance3D` per square cell of each tile. `instancing_mode` switches back to baking every instance into the tile mesh (`Flatten`), and `instancing_cell_size` sets the cell size (0 = one cell per model and tile). To restyle instanced content from a `set_for_each_tile_func` callback, use `tile.get_instanced_batches()`: a `material_override` on the tile does not reach it.
+
+`lod_fade_seconds` makes the change between levels of detail soft: the new tiles appear pixel by pixel over the old ones, which then disappear the same way, so there is never a hole. It is 0 (off) by default; 0.3 to 0.5 works well. Tiles that enter or leave the view switch at once, and so do water and the light sprites, whose materials are shaders of their own. Set it before the tileset loads. `get_frame_stats()` has the number of tiles on the way in `tiles_fading`.
 
 Materials use the glTF base colour, normal, metallic-roughness, occlusion and emissive textures, all sampled with the first UV set. Surfaces with a normal map that come without tangents get them while loading. KTX2 textures stay compressed in video memory in a format the GPU has (BC7, BC1/BC3, ETC2 or ASTC), and tiles that refer to the same image file share one texture, also while they load. A material with `extras.ray_only = true` is never drawn but takes part in `raycast()`: a simple stand-in for instanced detail, which has no ray data of its own.
 
