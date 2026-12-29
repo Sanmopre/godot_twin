@@ -13,10 +13,15 @@
 // tiles take over (both test the same region, in the fragment shader, on the undisplaced surface).
 // Lighting: the BSDF of GodotOceanWaves' water.gdshader (Atlas GDC 2019: GGX specular, subsurface tint, foam).
 //
-// Shore waves: `shore_distance` holds the signed distance to the coast (metres, positive on the sea; green: the sea
+// The coast: `shore_distance` holds the signed distance to the coast (metres, positive on the sea; green: the sea
 // tiles' surface height, which the wave mesh sits on, as the tiles' sea is not level) in a square of
-// `shore_extent` metres around `shore_center`, with axes `shore_east` / `shore_north` (engine space, updated by Ocean
-// every frame). Wave fronts roll towards the coast, steepen, break into foam and end in a swash line at the water's edge.
+// `shore_extent` metres around `shore_center`, with axes `shore_east` / `shore_north` (engine space, updated by
+// ShoreField every frame).
+// Surf: on beaches only. `shore_surf` holds the distance to the nearest beach and the share of the open sea's waves that
+// arrives there (0 in harbours, behind moles, in front of walls). Each wave is one of its own: numbered, with its own height
+// along its crest. It slows down as the water gets shallow (so the fronts close up), steepens, breaks where its height reaches
+// ~0.8 of the depth (high parts first, so the white water starts in patches), and leaves foam that thins out into lace.
+// At the water's edge it runs up the beach and back, over wet sand.
 //
 // Ships' wakes: `wake_mask` (WakeField; red: foam, green: slick) in a square of `wake_extent` metres around
 // `wake_center`; foam broken up by noise, the slick lighter (bubbles) and smoother than the sea around it.
@@ -78,17 +83,23 @@ uniform vec3 shore_center = vec3(0.0);
 uniform vec3 shore_east = vec3(1.0, 0.0, 0.0);
 uniform vec3 shore_north = vec3(0.0, 0.0, -1.0);
 uniform float shore_extent = 8192.0;
-/// How far from the coast the shore waves reach (m).
-uniform float shore_width = 160.0;
-/// Distance between wave fronts (m).
-uniform float shore_spacing = 30.0;
-/// Seconds between two wave fronts reaching the coast.
-uniform float shore_period = 8.0;
-/// Slope of the shore waves (0 = flat), scaled by the sea state.
-uniform float shore_slope = 0.35;
-/// Width of the swash (foam at the water's edge, m).
+uniform sampler2D shore_surf : filter_linear, repeat_disable; // r distance to the beach (m), g surf 0..1
+/// The surf fades in from this distance from the beach (m).
+uniform float surf_width = 200.0;
+/// Seconds between two waves reaching the beach.
+uniform float surf_period = 8.0;
+/// Height (m) of the waves before they break, in a calm and in a rough sea (`sea_state` 0 and 1).
+uniform vec2 surf_height = vec2(0.25, 1.9);
+/// Slope of the sea floor off the beach (0.02 = 2 m deep at 100 m): how fast the waves are and where they break.
+uniform float beach_slope = 0.02;
+/// How far (m) the water's edge runs up and down the beach.
 uniform float swash_width = 7.0;
-/// 0..1, from the wind: calm sea = small shore waves.
+/// The wave mesh reaches this far (m) onto a beach, under the terrain: the swash runs up to where the sand rises over it.
+uniform float beach_lap = 9.0;
+uniform vec3 wet_sand_color : source_color = vec3(0.47, 0.41, 0.33);
+/// The water's tint over the shallow sand.
+uniform vec3 shallow_color : source_color = vec3(0.27, 0.39, 0.40);
+/// 0..1, from the wind: calm sea = small surf.
 uniform float sea_state = 0.5;
 
 varying vec3 v_flat; // engine position on the undisplaced surface
@@ -97,6 +108,14 @@ varying float foam_factor;
 varying float fresnel;
 varying float wave_height;
 varying float sea_roughness;
+
+struct Surf {
+	float height; // of the surface over the still water (m)
+	float slope; // d height / d distance from the beach
+	float foam; // 0..1: how much of the surface is foam
+	float edge; // distance of the water's edge from the coast (m); nearer it is wet sand
+	float rush; // 0..1: the edge is running up
+};
 
 // --- noise, periodic over 256 cells (the noise scales below repeat every 64 km: noise_offset is modulo that)
 float hash(vec2 p) {
@@ -108,6 +127,24 @@ float value_noise(vec2 p) {
 	vec2 f = fract(p);
 	vec2 u = f * f * (3.0 - 2.0 * f);
 	return mix(mix(hash(i), hash(i + vec2(1, 0)), u.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), u.x), u.y);
+}
+
+/** Edges of a cell pattern, 0 inside the cells to 1 on their borders: foam's lace. */
+float lace(vec2 p) {
+	vec2 i = floor(p);
+	vec2 f = fract(p);
+	float d1 = 8.0;
+	float d2 = 8.0;
+	for (int y = -1; y <= 1; ++y) {
+		for (int x = -1; x <= 1; ++x) {
+			vec2 c = vec2(float(x), float(y));
+			vec2 r = c + vec2(hash(i + c), hash(i + c + vec2(71.0, 113.0))) - f;
+			float d = dot(r, r);
+			d2 = min(d2, max(d, d1));
+			d1 = min(d1, d);
+		}
+	}
+	return 1.0 - smoothstep(0.0, 0.6, sqrt(d2) - sqrt(d1));
 }
 
 /** Filter weights for a cubic B-spline. */
@@ -152,6 +189,70 @@ float coast_distance(vec3 world) {
 	return shore_sample(world).x;
 }
 
+/** The surf's field at a point: distance to the nearest beach (m) and the surf (0..1); no surf outside the field. */
+vec2 surf_sample(vec3 world) {
+	vec3 w = world - shore_center;
+	vec2 suv = vec2(dot(w, shore_east), -dot(w, shore_north)) / shore_extent + 0.5;
+	vec2 margin = min(suv, 1.0 - suv);
+	if (!shore_enabled || min(margin.x, margin.y) < 0.002) {
+		return vec2(1e4, 0.0);
+	}
+	vec2 b = textureLod(shore_surf, suv, 0.0).rg;
+	// hardly any waves are none: no faint rings in a harbour's mouth
+	return vec2(b.x, max(b.y - 0.1, 0.0) / 0.9 * smoothstep(0.002, 0.03, min(margin.x, margin.y)));
+}
+
+/** Height (m, x) of the wave `number` at `q`, unbroken, and how far it is broken there (0..1, y), in water `depth` deep. */
+vec2 surf_wave(float number, vec2 q, float depth, float offshore) {
+	number = mod(number, 251.0);
+	float set = 0.55 + 0.45 * hash(vec2(number, 7.0)); // some waves are bigger
+	vec2 shift = vec2(number * 17.3, number * 9.1);
+	float along = value_noise(q * 0.016 + shift) * 0.7 + value_noise(q * 0.05 + shift) * 0.3;
+	float h = offshore * set * smoothstep(0.1, 0.75, along);
+	return vec2(min(h, 0.7 * depth), smoothstep(0.55, 0.9, h / depth));
+}
+
+/** The surf at distance `d` from the highest line the swash reaches (`beach_lap` behind the coast), where `share` of the open sea's waves arrives. q: pattern coordinates. */
+Surf surf_at(float d, float share, vec2 q) {
+	Surf o;
+	float swash = swash_width * mix(0.35, 1.0, sea_state) * share;
+	d = max(d, 0.0);
+	// waves of period P in water h = slope * x deep travel at sqrt(g h): the time from x to the beach is 2 sqrt(x / (g slope))
+	float x = max(d - 0.6 * swash, 0.0);
+	float k = 1.0 / (sqrt(9.81 * beach_slope) * surf_period);
+	float bend = value_noise(q * 0.005) * 1.6 + value_noise(q * 0.021) * 0.35; // no front is straight, nor on time
+	float beat = TIME / surf_period + bend;
+	float phase = 2.0 * k * (sqrt(x + 2.0) - sqrt(2.0)) + beat;
+	float dphase = k / sqrt(x + 2.0);
+	float number = floor(phase); // the last wave that passed here
+	float f = phase - number; // and how long ago (periods)
+	float depth = beach_slope * x + 0.08;
+	float offshore = mix(surf_height.x, surf_height.y, sea_state) * share * smoothstep(surf_width, surf_width * 0.45, d);
+	vec2 next = surf_wave(number + 1.0, q, depth, offshore);
+	vec2 last = surf_wave(number, q, depth, offshore);
+	vec2 before = surf_wave(number - 1.0, q, depth, offshore);
+	// a wave's profile: a steep face towards the beach (steeper as it breaks), a long back
+	float s = f - 1.0;
+	float face = mix(0.17, 0.05, next.y);
+	float a = next.x * exp(-s * s / (face * face));
+	float b = last.x * exp(-f * f / (0.2 * 0.2));
+	float drying = smoothstep(0.0, 4.0, x);
+	o.height = (a + b) * drying;
+	o.slope = -2.0 * (a * s / (face * face) + b * f / (0.2 * 0.2)) * dphase * drying;
+	// foam: the white roller on the crest, then what it leaves behind
+	float ragged = (value_noise(q * 0.45 + vec2(0.0, TIME * 0.6)) - 0.5) * 0.05;
+	float roller = next.y * smoothstep(-0.085, -0.03, s + ragged);
+	float left = max(last.y * exp(-f * surf_period / 4.0), 0.8 * before.y * exp(-(f + 1.0) * surf_period / 4.0));
+	o.foam = clamp(max(roller, left), 0.0, 1.0) * smoothstep(0.02, 0.15, share);
+	// the water's edge: up fast with each wave, back slowly
+	float turn = fract(beat);
+	float size = 0.55 + 0.45 * hash(vec2(mod(floor(beat), 251.0), 7.0));
+	float run = sin(PI * pow(turn, 0.6)) * size;
+	o.edge = swash * (1.0 - run) + (value_noise(q * 0.22) - 0.5) * 0.3 * swash;
+	o.rush = smoothstep(0.75, 0.2, turn);
+	return o;
+}
+
 /** True where the wave mesh draws the sea instead of the tiles; `margin` (m) grows the region. */
 bool in_mesh(vec3 world, float margin) {
 	if (!mesh_active) {
@@ -159,7 +260,14 @@ bool in_mesh(vec3 world, float margin) {
 	}
 	vec3 d = world - mesh_center;
 	float r = mesh_radius + margin;
-	return dot(d, d) < r * r && coast_distance(world) > 2.0 - margin;
+	if (dot(d, d) >= r * r) {
+		return false;
+	}
+	if (coast_distance(world) > 2.0 - margin) {
+		return true;
+	}
+	vec2 beach = surf_sample(world);
+	return beach.y > 0.1 && beach.x > -beach_lap - margin;
 }
 
 void vertex() {
@@ -179,6 +287,10 @@ void vertex() {
 		base += mesh_up * (shore.y - mesh_height);
 		v_flat = base;
 		v_p = pattern_coords(base);
+		vec2 beach = surf_sample(base);
+		// Where the mesh and the tiles meet they overlap, and each ends behind the other: a surface that ends in front leaves
+		// a dark line (pixels it covers in the depth prepass and discards in the colour pass)
+		base += mesh_up * mix(-0.08, 0.08, beach.y > 0.1 ? 1.0 : smoothstep(1.5, 5.0, shore.x));
 		float fade = smoothstep(mesh_coast_fade.x, mesh_coast_fade.y, shore.x)
 				* (1.0 - smoothstep(0.6 * mesh_radius, 0.9 * mesh_radius, r)) * displacement_strength;
 		vec3 disp = vec3(0.0);
@@ -192,6 +304,10 @@ void vertex() {
 			}
 		}
 		disp *= fade;
+		float fine = 1.0 - smoothstep(1.5, 4.0, spacing); // the fronts are 10-30 m apart
+		if (beach.y > 0.01 && beach.x < surf_width && fine > 0.0) {
+			disp.y += surf_at(beach.x + beach_lap, beach.y, v_p + noise_offset).height * fine * displacement_strength;
+		}
 		VERTEX = base + pattern_east * disp.x + pattern_north * disp.z + mesh_up * disp.y; // the mesh's transform is identity
 		NORMAL = mesh_up;
 	} else {
@@ -201,12 +317,16 @@ void vertex() {
 }
 
 void fragment() {
-	if (in_mesh(v_flat, wave_mesh ? 1.0 : -1.0) != wave_mesh) {
-		discard; // the tiles leave the mesh's region to it, the mesh draws nothing outside it (they overlap by 2 m)
-	}
+	// derivatives first: past a discard they are undefined where a neighbouring pixel was discarded (dark seams)
 	vec2 p = v_p;
+	vec3 dp1 = dFdx(VERTEX), dp2 = dFdy(VERTEX);
+	vec2 du1 = dFdx(p), du2 = dFdy(p);
+	if (in_mesh(v_flat, wave_mesh ? 1.5 : -4.0) != wave_mesh) {
+		discard; // the tiles leave the mesh's region to it, the mesh draws nothing outside it (they overlap by 5.5 m: seen flat,
+		// a few cm between their heights shift the seam by metres)
+	}
 	float map_size = float(textureSize(normals, 0).x);
-	vec2 fw = fwidth(p);
+	vec2 fw = abs(du1) + abs(du2);
 	float footprint = max(fw.x, fw.y); // metres per pixel
 
 	// --- open sea: FFT cascades (slope and foam). Each cascade fades out where a pixel covers more than ~1.5 of its
@@ -235,43 +355,51 @@ void fragment() {
 	}
 	sea_roughness = mix(roughness, far_roughness, clamp(unresolved / max(total_scale, 1e-3), 0.0, 1.0) * mix(0.6, 1.0, sea_state));
 
-	// --- shore waves
-	if (shore_enabled) {
-		vec3 world = v_flat - shore_center;
-		vec2 local = vec2(dot(world, shore_east), dot(world, shore_north));
-		vec2 suv = vec2(local.x, -local.y) / shore_extent + 0.5; // texture v grows southward
-		if (all(greaterThan(suv, vec2(0.002))) && all(lessThan(suv, vec2(0.998)))) {
-			float d = abs(texture(shore_distance, suv).r);
-			if (d < shore_width) {
-				vec2 texel = 1.0 / vec2(textureSize(shore_distance, 0));
-				float px = shore_extent * texel.x; // metres per texel
-				vec2 dgrad = vec2(abs(texture(shore_distance, suv + vec2(texel.x, 0.0)).r) - abs(texture(shore_distance, suv - vec2(texel.x, 0.0)).r),
-						abs(texture(shore_distance, suv - vec2(0.0, texel.y)).r) - abs(texture(shore_distance, suv + vec2(0.0, texel.y)).r)) / (2.0 * px);
-				vec2 seaward = length(dgrad) > 1e-4 ? normalize(dgrad) : vec2(0.0);
-				vec2 q = p + noise_offset;
-
-				// fronts roll towards the coast; their spacing shrinks a little in shallow water
-				float along = value_noise(q * 0.004) * 6.2831853; // phase varies slowly along the coast
-				float k = 6.2831853 / (shore_spacing * mix(0.65, 1.0, smoothstep(0.0, shore_width, d)));
-				float phase = d * k + TIME * 6.2831853 / shore_period + along;
-				float wave = 0.5 + 0.5 * cos(phase);
-				float crest = pow(wave, 4.0); // narrow crests, long troughs
-				// waves grow towards the coast and die in the swash; fade where a pixel spans a front (moire)
-				float zone = smoothstep(shore_width, shore_width * 0.3, d) * smoothstep(0.0, swash_width * 1.5, d);
-				float resolve = 1.0 - smoothstep(shore_spacing * 0.15, shore_spacing * 0.5, fwidth(d));
-				float amp = zone * resolve * mix(0.35, 1.0, sea_state);
-				// slope of h = crest along the seaward direction: dh/dd = -4 wave^3 * 0.5 sin(phase) * k
-				float dh_dd = -2.0 * pow(wave, 3.0) * sin(phase) * k * shore_spacing / 6.2831853;
-				slope += seaward * dh_dd * shore_slope * amp;
-				// breaking foam on the crests near the coast, broken up along the front
-				float breakup = smoothstep(0.35, 0.75, value_noise(q * 0.08 + vec2(0.0, TIME * 0.3)));
-				float breaking = smoothstep(shore_width * 0.55, swash_width, d);
-				foam = max(foam, smoothstep(0.55, 0.95, crest) * breaking * amp * mix(0.5, 1.0, breakup));
-				// swash: foam at the water's edge, pulsing with the arriving fronts
-				float swash = smoothstep(swash_width, 0.0, d) * (0.65 + 0.35 * cos(TIME * 6.2831853 / shore_period + along));
-				foam = max(foam, swash * resolve * mix(0.6, 1.0, value_noise(q * 0.16 + TIME * 0.2)));
-			}
-		}
+	// --- surf on the beaches
+	vec2 beach = surf_sample(v_flat);
+	float sand = 0.0; // 1 = bare wet sand
+	float shallow = 0.0;
+	if (beach.y > 0.01 && beach.x < surf_width) {
+		vec2 q = p + noise_offset;
+		// towards the sea: up the distance to the beach
+		float px = shore_extent / float(textureSize(shore_surf, 0).x);
+		vec2 dgrad = vec2(surf_sample(v_flat + shore_east * px).x - surf_sample(v_flat - shore_east * px).x,
+				surf_sample(v_flat + shore_north * px).x - surf_sample(v_flat - shore_north * px).x);
+		vec2 seaward = length(dgrad) > 1e-4 ? normalize(dgrad) : vec2(0.0);
+		float from_top = beach.x + beach_lap;
+		Surf surf = surf_at(from_top, beach.y, q);
+		float near_beach = smoothstep(90.0, 10.0, beach.x) * beach.y;
+		slope *= 1.0 - 0.5 * near_beach; // the wind's waves die out in the shallows
+		foam *= 1.0 - near_beach;
+		wave_height += surf.height;
+		// where a pixel covers a good part of a wave only its foam is left
+		float resolve = 1.0 - smoothstep(3.0, 10.0, footprint);
+		slope += seaward * surf.slope * resolve;
+		// tumbling foam is rough: its lumps catch the light
+		float lump = 0.45;
+		vec2 lumps = vec2(value_noise((q + vec2(lump, 0.0)) * 1.1) - value_noise((q - vec2(lump, 0.0)) * 1.1),
+				value_noise((q + vec2(0.0, lump)) * 1.1) - value_noise((q - vec2(0.0, lump)) * 1.1));
+		slope += lumps * surf.foam * surf.foam * 0.9 * (1.0 - smoothstep(0.3, 1.2, footprint));
+		// the foam's lace: solid where there is much of it, a torn net that gets thinner as it dissolves
+		vec2 warp = vec2(value_noise(q * 0.35), value_noise(q * 0.35 + 37.0)) * 3.0
+				+ vec2(value_noise(q * 1.3 + 5.0), value_noise(q * 1.3 + 71.0)) * 0.9;
+		float bubbles = value_noise(q * 3.1) * 0.5 + value_noise(q * 9.3 + 19.0) * 0.5;
+		float net = lace((q + warp) * 0.42) * 0.4 + lace((q + warp * 0.6) * 1.25 + 11.0) * 0.25 + bubbles * 0.2
+				+ value_noise(q * 0.13) * 0.15;
+		float detail = 1.0 - smoothstep(0.2, 1.0, footprint);
+		float cover = surf.foam;
+		float white = mix(cover * cover, min(smoothstep(1.0 - cover, 1.5 - cover, net + 0.55 * cover * cover)
+				* mix(0.7 + 0.3 * bubbles, 1.0, cover) + cover * cover * 0.2, 1.0), detail);
+		shallow = exp(-max(from_top - surf.edge, 0.0) * beach_slope / 0.7) * min(beach.y * 2.0, 1.0);
+		// the swash: a film of water over wet sand, with foam along its edge
+		float film = from_top - surf.edge; // metres behind the water's edge
+		sand = 1.0 - smoothstep(-0.3, 0.3 + swash_width * 0.6, film);
+		float line = smoothstep(-0.25, 0.1, film) * exp(-max(film, 0.0) / mix(0.5, 2.2, surf.rush));
+		white *= smoothstep(-0.2, 0.3, film);
+		white = max(white, smoothstep(0.25, 0.7, line * mix(0.6, 1.0, surf.rush) + (net - 0.5) * 0.5) * step(0.05, line) * detail + line * 0.5 * (1.0 - detail));
+		foam = max(foam, white);
+		slope *= 1.0 - 0.9 * sand;
+		sea_roughness = mix(sea_roughness, 0.28, sand);
 	}
 	// --- ships' wakes: churned water (foam broken into patches and streaks fixed to the sea, lighter water under it)
 	// and the smooth slick the turbulent wake leaves (its small waves damped)
@@ -307,8 +435,6 @@ void fragment() {
 		grad_u = (VIEW_MATRIX * vec4(pattern_east, 0.0)).xyz;
 		grad_v = (VIEW_MATRIX * vec4(pattern_north, 0.0)).xyz;
 	} else {
-		vec3 dp1 = dFdx(VERTEX), dp2 = dFdy(VERTEX);
-		vec2 du1 = dFdx(p), du2 = dFdy(p);
 		vec3 c = cross(dp1, dp2);
 		float area = length(c);
 		n = area > 1e-12 ? c / area : normalize(NORMAL);
@@ -328,7 +454,8 @@ void fragment() {
 	}
 	NORMAL = wn;
 
-	ALBEDO = mix(mix(water_color, vec3(0.03, 0.11, 0.12), aerated * 0.7), foam_color, foam_factor);
+	vec3 body = mix(mix(water_color, shallow_color, shallow * 0.8), vec3(0.03, 0.11, 0.12), aerated * 0.7);
+	ALBEDO = mix(mix(body, wet_sand_color, sand), foam_color, foam_factor);
 	fresnel = mix(pow(1.0 - dot(VIEW, NORMAL), 5.0 * exp(-2.69 * sea_roughness)) / (1.0 + 22.7 * pow(sea_roughness, 1.5)), 1.0, REFLECTANCE);
 	ROUGHNESS = (1.0 - fresnel) * foam_factor + sea_roughness * mix(0.25, 1.0, foam_factor);
 	// a lobe reaching under the horizon would blur in the sky's lit ground (khaki sea); from a wave it would only
@@ -367,6 +494,6 @@ void light() {
 	float sss_height = max(0.0, wave_height + 2.5) * pow(max(dot(LIGHT, -VIEW), 0.0), 4.0) * pow(0.5 - 0.5 * dot(LIGHT, NORMAL), 3.0);
 	float sss_near = 0.5 * pow(dot_nv, 2.0);
 	float lambertian = 0.5 * dot_nl;
-	DIFFUSE_LIGHT += mix((sss_height + sss_near) * sss_modifier / (1.0 + light_mask) + lambertian, foam_color, foam_factor)
+	DIFFUSE_LIGHT += mix((sss_height + sss_near) * sss_modifier / (1.0 + light_mask) + lambertian, foam_color * min(0.25 + 1.0 * dot_nl, 1.1), foam_factor)
 			* (1.0 - fresnel) * ATTENUATION * LIGHT_COLOR;
 }
