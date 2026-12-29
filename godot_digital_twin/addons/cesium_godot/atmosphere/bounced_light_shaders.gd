@@ -465,15 +465,16 @@ float bl_mirror_distance(vec3 q, int layer) {
 	return f.y < 0.5 ? (f.x < 0.5 ? d.w : d.z) : (f.x < 0.5 ? d.x : d.y);
 }
 
-// Follows a reflected ray through what mirror `layer` saw. rgb: the colour met, a: 1, or 0 for the open sky;
-// returns how sure that is (0: the ray went behind something)
+// Follows a reflected ray through what mirror `layer` saw. rgb: the light met, weighted; a: how much of the ray met
+// something. Returns how sure that is (the rest: the ray went behind something). Where it goes behind an edge, what is
+// there is taken for less and less, and softer: a hard switch would show as ragged patches.
 float bl_mirror(int layer, vec4 place, vec3 p, vec3 dir, float lod, out vec4 color) {
 	vec3 o = p - place.xyz;
 	color = vec4(0.0);
 	bool was_open = false;
 	float before = 0.0;
-	float t = 0.35;
-	for (int i = 0; i < 44; i++) {
+	float t = 0.2;
+	for (int i = 0; i < 72; i++) {
 		vec3 q = o + dir * t;
 		bool open = length(q) < bl_mirror_distance(q, layer);
 		if (!open && was_open) {
@@ -491,16 +492,19 @@ float bl_mirror(int layer, vec4 place, vec3 p, vec3 dir, float lod, out vec4 col
 			vec3 qb = o + dir * b;
 			float off = length(qb) - bl_mirror_distance(qb, layer);
 			float slack = 0.35 + 0.03 * b;
-			if (off < slack) {
-				color = vec4(textureLod(bounced_light_mirrors, vec3(bl_oct(qb), float(layer)), lod).rgb * place.w, 1.0);
-				return 1.0 - smoothstep(slack * 0.5, slack, off);
+			float w = (1.0 - smoothstep(slack * 0.5, slack * 5.0, off)) * (1.0 - color.a);
+			float soft = lod + 3.5 * smoothstep(slack * 0.5, slack * 2.5, off);
+			color += vec4(textureLod(bounced_light_mirrors, vec3(bl_oct(qb), float(layer)), soft).rgb * place.w, 1.0) * w;
+			if (color.a > 0.97) {
+				color /= color.a;
+				return 1.0;
 			}
 		}
 		was_open = open;
 		before = t;
-		t = t * 1.15 + 0.03;
+		t = t * 1.08 + 0.03;
 	}
-	return was_open ? 1.0 : 0.0;
+	return was_open ? 1.0 : color.a;
 }
 """
 
@@ -543,10 +547,10 @@ const MATERIAL_TAIL := """
 					continue;
 				}
 				vec4 c;
-				float w = bl_mirror(int(bounced_light_scale.w + 0.5) >> (i * 2) & 3, place, bl_p, bl_r, sqrt(ROUGHNESS) * 6.0 - 0.8, c);
-				w *= (i == 0 ? bounced_light_scale.z : 1.0) * (1.0 - bl_sure);
-				bl_seen += c * w;
-				bl_sure += w;
+				float sure = bl_mirror(int(bounced_light_scale.w + 0.5) >> (i * 2) & 3, place, bl_p, bl_r, sqrt(ROUGHNESS) * 6.0 - 0.8, c);
+				float w = (i == 0 ? bounced_light_scale.z : 1.0) * (1.0 - bl_sure);
+				bl_seen += c * w; // already weighted by how sure it is
+				bl_sure += sure * w;
 			}
 			vec4 bl_soft = vec4(bl_dr.rgb, 1.0 - bl_dr.a);
 			bl_soft = bl_seen + bl_soft * (1.0 - bl_sure);

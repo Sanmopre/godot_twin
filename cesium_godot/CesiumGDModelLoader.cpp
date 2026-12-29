@@ -513,6 +513,8 @@ Ref<StandardMaterial3D> create_material(const TileMaterialData& data, bool useVe
 				// Leaves let part of the light through: a crown against the sun glows instead of turning black
 				material->set_feature(BaseMaterial3D::FEATURE_BACKLIGHT, true);
 				material->set_backlight(Color(0.30f, 0.36f, 0.14f));
+				// Their normals point out of the crown, not off the leaf: the usual shine would be a pale edge all over
+				material->set_specular(0.1f);
 			}
 			break;
 		case 2:
