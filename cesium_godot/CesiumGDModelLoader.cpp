@@ -1543,65 +1543,77 @@ std::vector<Ref<MultiMesh>> CesiumGDModelLoader::create_instanced_multimeshes(co
 
 	// Prototype meshes, shared across tiles. Their materials are acquired on a hit
 	// too, so the cached mesh never refers to a texture whose entry was dropped.
-	std::vector<Ref<ArrayMesh>> prototypeMeshes(data.prototypes.size());
+	struct PrototypeMesh {
+		Ref<ArrayMesh> mesh;
+		bool casts = false;
+	};
+	std::vector<std::vector<PrototypeMesh>> prototypeMeshes(data.prototypes.size());
 	for (size_t p = 0; p < data.prototypes.size(); ++p) {
 		const PrototypeData& prototype = data.prototypes[p];
-		std::vector<Ref<Material>> materials;
-		std::string key = "proto:" + prototype.key;
+		std::vector<const TileSurfaceData*> surfaces;
 		for (const TileSurfaceData& surface : prototype.surfaces) {
-			if (surface.vertices.is_empty() || surface.indices.is_empty()) {
-				continue;
+			if (!surface.vertices.is_empty() && !surface.indices.is_empty() && surfaces.size() < static_cast<size_t>(MAX_SURFACES_PER_MESH)) {
+				surfaces.push_back(&surface);
 			}
-			Ref<Material> material = shared.material(surface.materialIndex, surface.hasColors, surface.hasNormals, surface.hasTangents, surface.primitiveType);
-			materials.push_back(material);
-			key += "|" + hex(static_cast<uint64_t>(material->get_instance_id()));
 		}
-		if (materials.empty()) {
-			continue;
-		}
-		Ref<ArrayMesh> mesh = cache.acquire(key);
-		if (mesh.is_null()) {
-			mesh.instantiate();
-			size_t m = 0;
-			for (const TileSurfaceData& surface : prototype.surfaces) {
-				if (surface.vertices.is_empty() || surface.indices.is_empty()) {
-					continue;
-				}
-				mesh->add_surface_from_arrays(surface.primitiveType, surface_arrays(surface));
-				mesh->surface_set_material(mesh->get_surface_count() - 1, materials[m++]);
-				if (mesh->get_surface_count() >= MAX_SURFACES_PER_MESH) {
-					break;
-				}
+		// A lamp stays in one piece: NightLights finds its light by the shape of the whole model
+		const bool lamp = std::any_of(surfaces.begin(), surfaces.end(), [&](const TileSurfaceData* surface) {
+			const int32_t mi = surface->materialIndex;
+			return mi >= 0 && mi < static_cast<int32_t>(data.materials.size()) && data.materials[mi].surfaceMaterial == "light";
+		});
+		const bool split = options.splitPrototypes && !lamp;
+		const size_t perMesh = split ? 1 : std::max<size_t>(surfaces.size(), 1);
+		for (size_t first = 0; first < surfaces.size(); first += perMesh) {
+			const std::vector<const TileSurfaceData*> group(surfaces.begin() + first, surfaces.begin() + std::min(first + perMesh, surfaces.size()));
+			std::vector<Ref<Material>> materials;
+			std::string key = "proto:" + prototype.key;
+			if (split) {
+				key += "#" + std::to_string(first);
 			}
-			cache.insert(key, mesh);
+			bool casts = false;
+			for (const TileSurfaceData* s : group) {
+				const TileSurfaceData& surface = *s;
+				const int32_t mi = surface.materialIndex;
+				casts = casts || mi < 0 || mi >= static_cast<int32_t>(data.materials.size()) || data.materials[mi].castShadows;
+				Ref<Material> material = shared.material(surface.materialIndex, surface.hasColors, surface.hasNormals, surface.hasTangents, surface.primitiveType);
+				materials.push_back(material);
+				key += "|" + hex(static_cast<uint64_t>(material->get_instance_id()));
+			}
+			Ref<ArrayMesh> mesh = cache.acquire(key);
+			if (mesh.is_null()) {
+				mesh.instantiate();
+				size_t m = 0;
+				for (const TileSurfaceData* surface : group) {
+					mesh->add_surface_from_arrays(surface->primitiveType, surface_arrays(*surface));
+					mesh->surface_set_material(mesh->get_surface_count() - 1, materials[m++]);
+				}
+				cache.insert(key, mesh);
+			}
+			acquiredKeys.push_back(key);
+			prototypeMeshes[p].push_back({ mesh, casts });
 		}
-		acquiredKeys.push_back(key);
-		prototypeMeshes[p] = mesh;
 	}
 
 	for (const InstanceCell& cell : data.cells) {
-		if (cell.instanceCount <= 0 || cell.prototype < 0 || prototypeMeshes[cell.prototype].is_null()) {
+		if (cell.instanceCount <= 0 || cell.prototype < 0) {
 			continue;
 		}
-		Ref<MultiMesh> multimesh;
-		multimesh.instantiate();
-		multimesh->set_transform_format(MultiMesh::TRANSFORM_3D);
-		multimesh->set_use_colors(false);
-		multimesh->set_use_custom_data(false);
-		// The mesh before the instances: set after them, it costs ~10x more (0.7 ms per multimesh, on this thread)
-		multimesh->set_mesh(prototypeMeshes[cell.prototype]);
-		multimesh->set_instance_count(cell.instanceCount);
-		// The bounds before the buffer: without them set_buffer computes them over every instance
-		multimesh->set_custom_aabb(cell.aabb);
-		multimesh->set_buffer(cell.transforms);
-		result.push_back(multimesh);
-		if (castShadows != nullptr) {
-			bool casts = false;
-			for (const TileSurfaceData& surface : data.prototypes[cell.prototype].surfaces) {
-				const int32_t m = surface.materialIndex;
-				casts = casts || m < 0 || m >= static_cast<int32_t>(data.materials.size()) || data.materials[m].castShadows;
+		for (const PrototypeMesh& prototype : prototypeMeshes[cell.prototype]) {
+			Ref<MultiMesh> multimesh;
+			multimesh.instantiate();
+			multimesh->set_transform_format(MultiMesh::TRANSFORM_3D);
+			multimesh->set_use_colors(false);
+			multimesh->set_use_custom_data(false);
+			// The mesh before the instances: set after them, it costs ~10x more (0.7 ms per multimesh, on this thread)
+			multimesh->set_mesh(prototype.mesh);
+			multimesh->set_instance_count(cell.instanceCount);
+			// The bounds before the buffer: without them set_buffer computes them over every instance
+			multimesh->set_custom_aabb(cell.aabb);
+			multimesh->set_buffer(cell.transforms);
+			result.push_back(multimesh);
+			if (castShadows != nullptr) {
+				castShadows->push_back(prototype.casts);
 			}
-			castShadows->push_back(casts);
 		}
 	}
 	return result;

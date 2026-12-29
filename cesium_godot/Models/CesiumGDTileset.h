@@ -19,6 +19,7 @@ using namespace godot;
 #include <unordered_set>
 #include <memory>
 #include "Utils/TileRayData.h"
+#include "Models/TileFader.h"
 
 class RemoteAssetAccessor;
 
@@ -149,6 +150,11 @@ public:
 	/// Draws each lamp of a light material also as a sprite at least a few pixels wide (tiles loaded after a change).
 	void set_light_sprites(bool enabled);
 	bool get_light_sprites() const;
+	/// Seconds that a change between levels of detail takes (0 = the tiles switch at once): the new tiles appear pixel by
+	/// pixel over the old ones. Tiles that come into view or leave it are not faded. Set it before the tileset loads:
+	/// repeated pieces of tiles loaded while it was 0 switch at once.
+	void set_lod_fade_seconds(double seconds);
+	double get_lod_fade_seconds() const;
 	/// Instance ids of the light materials created (main thread; freed ones are dropped on rescale).
 	std::vector<uint64_t>& light_materials() { return m_lightMaterials; }
 	/// The light sprites' shader, created on first use (main thread).
@@ -256,6 +262,11 @@ private:
 	Ref<Material> m_waterMaterial;
 	double m_lightEmissionScale = 1.0;
 	bool m_lightSprites = true;
+	double m_lodFadeSeconds = 0.0;
+	TileFader m_fader;
+	/// Shows the change from the tiles of the last selection to those of this one (m_shownTiles and `gone`).
+	void fade_changes(const std::unordered_set<const Cesium3DTilesSelection::Tile*>& before, const std::vector<const Cesium3DTilesSelection::Tile*>& gone);
+	static Cesium3DTile* node_of(const Cesium3DTilesSelection::Tile& tile);
 	Ref<Shader> m_lightSpriteShader;
 	std::vector<uint64_t> m_lightMaterials;
 

@@ -35,6 +35,7 @@ sources = [
     cesium_build_utils.get_root_dir() + "/Models/Cesium3DTile.cpp",
     cesium_build_utils.get_root_dir() + "/Models/TileMetadata.cpp",
     cesium_build_utils.get_root_dir() + "/Models/CesiumGlobe.cpp",
+    cesium_build_utils.get_root_dir() + "/Models/TileFader.cpp",
     cesium_build_utils.get_root_dir() + "/Models/CesiumPropertyInfo.cpp",
     cesium_build_utils.get_root_dir() + "/Implementations/GodotFileAssetAccessor.cpp",
     cesium_build_utils.get_root_dir() + "/Implementations/GodotPrepareRenderResources.cpp",
