@@ -1,5 +1,7 @@
 #include "GodotPrepareRenderResources.h"
+#include "CesiumGltf/ExtensionBufferViewExtMeshoptCompression.h"
 #include "CesiumGltf/ImageAsset.h"
+#include "CesiumGltfReader/GltfReader.h"
 #include "CesiumGltfReader/ImageDecoder.h"
 #include "Models/Cesium3DTile.h"
 #include "Models/CesiumGlobe.h"
@@ -9,6 +11,7 @@
 #include "glm/fwd.hpp"
 #include "godot_cpp/core/error_macros.hpp"
 #include <godot_cpp/core/object.hpp>
+#include <algorithm>
 #include <chrono>
 #include <memory>
 
@@ -44,13 +47,40 @@ Cesium3DTile* GodotPrepareRenderResources::get_tile_node(const void* renderResou
 	return Object::cast_to<Cesium3DTile>(ObjectDB::get_instance(resources->nodeId));
 }
 
+namespace {
+/// cesium-native decodes EXT_meshopt_compression while it reads a glTF, before it downloads the buffers that lie in files of
+/// their own, and not again afterwards: meshes in such buffers (pieces shared by several tiles) would be missing.
+void decode_external_buffers(CesiumGltf::Model& model) {
+	const bool packed = std::any_of(model.bufferViews.begin(), model.bufferViews.end(), [](const CesiumGltf::BufferView& view) {
+		return view.hasExtension<CesiumGltf::ExtensionBufferViewExtMeshoptCompression>();
+	});
+	if (!packed) {
+		return;
+	}
+	CesiumGltfReader::GltfReaderOptions options; // what is decoded already stays as it is
+	options.decodeDataUrls = false;
+	options.decodeEmbeddedImages = false;
+	options.decodeDraco = false;
+	options.applyTextureTransform = false;
+	model.addExtensionUsed(CesiumGltf::ExtensionBufferViewExtMeshoptCompression::ExtensionName);
+	CesiumGltfReader::GltfReaderResult result{ std::move(model), {}, {} };
+	CesiumGltfReader::GltfReader reader;
+	reader.postprocessGltf(result, options);
+	model = std::move(*result.model);
+	for (const std::string& warning : result.warnings) {
+		ERR_PRINT(String("glTF: ") + String::utf8(warning.c_str()));
+	}
+}
+} // namespace
+
 CesiumAsync::Future<Cesium3DTilesSelection::TileLoadResultAndRenderResources> GodotPrepareRenderResources::prepareInLoadThread(const CesiumAsync::AsyncSystem& asyncSystem, Cesium3DTilesSelection::TileLoadResult&& tileLoadResult, const glm::dmat4& transform, const std::any& rendererOptions)
 {
 	// Runs on a worker thread: build plain vertex/image data only. Nodes and
 	// GPU resources are created in prepareInMainThread.
-	const CesiumGltf::Model* model = std::get_if<CesiumGltf::Model>(&tileLoadResult.contentKind);
+	CesiumGltf::Model* model = std::get_if<CesiumGltf::Model>(&tileLoadResult.contentKind);
 	void* loadResult = nullptr;
 	if (model != nullptr) {
+		decode_external_buffers(*model);
 		TileBuildOptions options;
 		options.instancing = this->m_tileset->get_instancing_mode() == Cesium3DTileset::INSTANCING_MULTIMESH;
 		options.cellSize = this->m_tileset->get_instancing_cell_size();
