@@ -25,7 +25,7 @@ func _run() -> void:
 	var found := lights._floods
 	_check(found.size() == 2, "one light for each mast: %d" % found.size())
 	if found.size() == 2:
-		_check(found[0].position.distance_to(Vector3(0, 24.333, 0)) < 0.01, "in the middle of its lamps: %s" % found[0].position)
+		_check(found[0].position.distance_to(Vector3(0, 24.333, 0) + out * 1.2) < 0.01, "just before the middle of its lamps: %s" % found[0].position)
 		_check((-found[0].basis.z).distance_to(out) < 0.01, "shines the way the lenses face: %s" % -found[0].basis.z)
 		_check((-found[1].basis.z).distance_to(Vector3.DOWN) < 0.01, "lamps to both sides: straight down: %s" % -found[1].basis.z)
 		lights.night = 1.0

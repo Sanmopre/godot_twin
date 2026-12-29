@@ -95,8 +95,9 @@ const WINDOW_SHADER := preload("night_windows.gdshader")
 ## Reach of a mast's light (m) and its cone (degrees from the middle of the beam).
 @export var flood_range := 140.0
 @export_range(10.0, 89.0) var flood_angle := 76.0
-## Brightest a white surface 25 m from the lamps is drawn (display units, 1 = white).
-@export var flood_pool_max_display := 0.9
+## Brightest a white surface 25 m from the lamps is drawn (display units, 1 = white): over 1, because concrete is grey and
+## most of it is farther away.
+@export var flood_pool_max_display := 2.4
 ## Lamps of one mast are at most this far apart (m).
 @export var flood_spread := 6.0
 ## Masts farther than this from the camera light nothing (m), and those nearer than the second number cast shadows.
@@ -603,7 +604,7 @@ func _add_flood(node: Node3D, at: Vector3, facing: Vector3, group: String) -> vo
 	var light := SpotLight3D.new()
 	light.name = "Flood"
 	light.set_meta(&"light_group", group)
-	light.transform = Transform3D(_looking_down(-facing), at)
+	light.transform = Transform3D(_looking_down(-facing), at + facing * 1.2) # in front of the lamps, which cast no shadow on the ground
 	light.light_color = flood_color
 	light.light_specular = 0.3
 	light.spot_range = flood_range
