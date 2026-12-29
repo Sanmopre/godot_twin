@@ -32,6 +32,8 @@ render_mode cull_disabled, shadows_disabled; // tile winding is inverted: orient
 #define REFLECTANCE 0.02
 
 group_uniforms colours;
+// Added to TIME (s): scenes on several computers give it values that make the sum the same (Ocean.shared_time).
+uniform float time_offset = 0.0;
 uniform vec3 water_color : source_color = vec3(0.10, 0.15, 0.18);
 uniform vec3 foam_color : source_color = vec3(0.86, 0.88, 0.88);
 uniform float roughness : hint_range(0.0, 1.0) = 0.2;
@@ -221,7 +223,7 @@ Surf surf_at(float d, float share, vec2 q) {
 	float x = max(d - 0.6 * swash, 0.0);
 	float k = 1.0 / (sqrt(9.81 * beach_slope) * surf_period);
 	float bend = value_noise(q * 0.005) * 1.6 + value_noise(q * 0.021) * 0.35; // no front is straight, nor on time
-	float beat = TIME / surf_period + bend;
+	float beat = (TIME + time_offset) / surf_period + bend;
 	float phase = 2.0 * k * (sqrt(x + 2.0) - sqrt(2.0)) + beat;
 	float dphase = k / sqrt(x + 2.0);
 	float number = floor(phase); // the last wave that passed here
@@ -240,7 +242,7 @@ Surf surf_at(float d, float share, vec2 q) {
 	o.height = (a + b) * drying;
 	o.slope = -2.0 * (a * s / (face * face) + b * f / (0.2 * 0.2)) * dphase * drying;
 	// foam: the white roller on the crest, then what it leaves behind
-	float ragged = (value_noise(q * 0.45 + vec2(0.0, TIME * 0.6)) - 0.5) * 0.05;
+	float ragged = (value_noise(q * 0.45 + vec2(0.0, (TIME + time_offset) * 0.6)) - 0.5) * 0.05;
 	float roller = next.y * smoothstep(-0.085, -0.03, s + ragged);
 	float left = max(last.y * exp(-f * surf_period / 4.0), 0.8 * before.y * exp(-(f + 1.0) * surf_period / 4.0));
 	o.foam = clamp(max(roller, left), 0.0, 1.0) * smoothstep(0.02, 0.15, share);

@@ -161,6 +161,20 @@ func reset_history() -> void:
 		_effect.reset_history = true
 
 
+## Where and when the clouds' pattern starts: ECEF of its anchor and the Julian date. Two scenes with the same start, clock
+## and settings show the same clouds. Empty until the first frame with a sky.
+func get_pattern_start() -> PackedFloat64Array:
+	return _anchor_ecef + PackedFloat64Array([_start_jd]) if not _anchor_ecef.is_empty() else PackedFloat64Array()
+
+
+func set_pattern_start(start: PackedFloat64Array) -> void:
+	if start.size() != 4 or start == get_pattern_start():
+		return
+	_set_anchor(start.slice(0, 3))
+	_start_jd = start[3]
+	reset_history()
+
+
 func _install_effect() -> void:
 	var environment := atmosphere.world_environment
 	if environment == null:
@@ -526,9 +540,9 @@ func active_layers() -> Array[Dictionary]:
 
 func _set_anchor(origin: PackedFloat64Array) -> void:
 	_anchor_ecef = origin
-	# The georeference origin is at this latitude / longitude (degrees)
-	var lat := deg_to_rad(georeference.latitude)
-	var lon := deg_to_rad(georeference.longitude)
+	var lla := GeoViewCamera.ecef_to_lla(origin[0], origin[1], origin[2])
+	var lat := deg_to_rad(lla[0])
+	var lon := deg_to_rad(lla[1])
 	_anchor_east = Vector3(-sin(lon), cos(lon), 0.0)
 	_anchor_north = Vector3(-sin(lat) * cos(lon), -sin(lat) * sin(lon), cos(lat))
 

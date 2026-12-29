@@ -9,7 +9,11 @@ extends Node
 ## read) does not change. A camera with attributes of its own is left alone.
 
 @export var atmosphere: Atmosphere
-@export var camera: Camera3D
+@export var camera: Camera3D:
+	set(value):
+		if camera != value and camera != null and is_instance_valid(camera) and camera.attributes == _attributes:
+			camera.attributes = null
+		camera = value
 @export var enabled := true
 ## Most that a dark image is brightened (2 = one stop).
 @export_range(1.0, 8.0) var max_gain := 3.5
@@ -21,6 +25,10 @@ extends Node
 @export var night_elevation := -4.0
 ## In images with ground, the sky counts at most this bright (display units); about what blue sky has.
 @export_range(0.01, 1.0) var sky_cap := 0.1
+
+## A level measured somewhere else (get_level() of another computer that shows the same scene): the image is exposed for
+## it, whatever it shows itself. Negative: this image is measured.
+var fixed_level := -1.0
 
 var _attributes := CameraAttributesPractical.new()
 var _last_usec := 0
@@ -83,6 +91,11 @@ static func metered_level(measured: Vector4) -> float:
 	return measured.x * ground + sky * (1.0 - ground)
 
 
+## The mean luminance the image is exposed for now; negative before the first measure.
+func get_level() -> float:
+	return _level
+
+
 ## Gain allowed now, from the sun's elevation (degrees).
 func allowed_gain(sun_elevation: float) -> float:
 	return lerpf(1.0, max_gain, smoothstep(night_elevation, night_elevation + 8.0, sun_elevation))
@@ -117,6 +130,12 @@ func _process(_delta: float) -> void:
 	_attributes.auto_exposure_speed = frame_speed(seconds)
 	_attributes.auto_exposure_max_sensitivity = bright_enough * 800.0
 	_attributes.auto_exposure_min_sensitivity = bright_enough * 800.0 / allowed_gain(elevation)
+	if fixed_level >= 0.0:
+		_remove_meter()
+		_level = fixed_level
+		_attributes.auto_exposure_max_sensitivity = _level * 800.0
+		_attributes.auto_exposure_min_sensitivity = _level * 800.0
+		return
 	_place_meter()
 	if _meter == null or _meter.result.x < 0.0:
 		return # until the first measure: the engine's own mean
