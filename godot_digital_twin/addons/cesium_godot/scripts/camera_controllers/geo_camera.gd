@@ -342,7 +342,7 @@ func _update_zoom_shadows() -> void:
 	if _shadow_base < 0.0 or not is_equal_approx(cur, _shadow_set):
 		_shadow_base = cur
 	var want := _shadow_base
-	if zoom_shadows and current and zoom > 1.0:
+	if zoom_shadows and current and zoom > 1.0 and not get_viewport().disable_3d:
 		want = minf(_shadow_base * zoom, maxf(far, _shadow_base))
 	if not is_equal_approx(want, cur):
 		light.directional_shadow_max_distance = want

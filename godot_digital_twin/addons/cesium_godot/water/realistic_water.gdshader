@@ -20,6 +20,12 @@ render_mode world_vertex_coords, cull_disabled, depth_draw_always;
 
 uniform sampler2D screen : hint_screen_texture, filter_linear_mipmap_anisotropic, repeat_disable;
 group_uniforms colours;
+// Seconds on the clock that several computers share (Ocean.shared_time); negative: TIME.
+uniform float shared_time = -1.0;
+
+float clock() {
+	return shared_time < 0.0 ? TIME : shared_time;
+}
 uniform vec3 absorptioncolour : source_color = vec3(0.55, 0.78, 0.82);
 uniform float absorptionmultiplier = 1.0;
 /// Lit colour of the water body, mixed over the refraction.
@@ -102,8 +108,8 @@ void vertex() {
 	flow = UV2;
 	cover = COLOR.a;
 	position = metres;
-	UV = metres * samplerscale + (sampler1speed * TIME);
-	UV2 = metres * samplerscale + (sampler2speed * TIME);
+	UV = metres * samplerscale + (sampler1speed * clock());
+	UV2 = metres * samplerscale + (sampler2speed * clock());
 	float height = mix(texture(height1tex, UV),texture(height2tex, UV2),samplermix).x;
 	VERTEX.y += (height - 0.5) * heightstrength;
 	wposition = VERTEX;
@@ -285,8 +291,8 @@ void reflection(vec3 normal, vec3 vertex, mat4 projection_matrix, inout vec3 emi
 
 /// Blend of the two scrolling normal textures at p (metres).
 vec2 sample_normal(vec2 p) {
-	vec2 uv1 = p * samplerscale + sampler1speed * TIME;
-	vec2 uv2 = p * samplerscale + sampler2speed * TIME;
+	vec2 uv1 = p * samplerscale + sampler1speed * clock();
+	vec2 uv2 = p * samplerscale + sampler2speed * clock();
 	return mix(texture(normal1tex, uv1), texture(normal2tex, uv2), samplermix).xy;
 }
 
@@ -312,8 +318,8 @@ void fragment() {
 	if (dot(flow, flow) > 0.25) {
 		// Rivers: two phases offset along the flow, crossfaded, so the pattern moves
 		// downstream without stretching over time
-		float t0 = fract(TIME / flow_cycle);
-		float t1 = fract(TIME / flow_cycle + 0.5);
+		float t0 = fract(clock() / flow_cycle);
+		float t1 = fract(clock() / flow_cycle + 0.5);
 		float rush = clamp(length(flow) - 1.0, 0.0, 1.0);
 		vec2 dir = normalize(flow) * flow_speed * (1.0 + 2.0 * rush) * flow_cycle;
 		float w = abs(t0 * 2.0 - 1.0);

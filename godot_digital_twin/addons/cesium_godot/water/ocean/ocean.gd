@@ -80,6 +80,13 @@ extends Node
 ## The mesh is hidden above this height over the sea (m): from there the waves do not show in the geometry.
 @export var mesh_max_height := 1500.0
 
+## Seconds on a clock that several computers share, set every frame before this node's _process: they then show the same
+## waves, surf and wakes at the same instant. NAN: a clock of its own.
+var shared_time := NAN:
+	set(v):
+		shared_time = v
+		material.set_shader_parameter(&"shared_time", shader_time(v))
+
 var cascades: Array[WaveCascadeParameters] = []
 var generator: WaveGenerator
 var shore: ShoreField
@@ -155,6 +162,11 @@ func _process(delta: float) -> void:
 		WorkerThreadPool.wait_for_task_completion(_mesh_task)
 		_mesh_task = -1
 		_finish_mesh()
+	if wake:
+		wake.shared_time = shared_time
+	if not is_nan(shared_time):
+		_update_shared()
+		return
 	if _time >= _next_update:
 		var step := 1.0 / updates_per_second
 		# clamped: after a hitch (tiles loading) a long step would grow the foam all at once
@@ -162,6 +174,25 @@ func _process(delta: float) -> void:
 		_next_update = _time + step
 		generator.update(update_delta, cascades)
 	_time += delta
+
+
+## What the water shaders take as their `shared_time`: within an hour, for the precision of a shader's numbers.
+static func shader_time(time: float) -> float:
+	return -1.0 if is_nan(time) else fposmod(time, 3600.0)
+
+
+## The waves at `shared_time`: updated at whole steps of the shared clock, the same instants everywhere.
+func _update_shared() -> void:
+	var step := 1.0 / updates_per_second
+	var now := floorf(shared_time / step) * step
+	if now == _time:
+		return
+	var delta := clampf(now - _time, 0.0, 2.0 * step) # foam grows with it: not all at once after a hitch
+	_time = now
+	_next_update = now + step # for when the clock is its own again
+	for i in cascades.size():
+		cascades[i].time = 120.0 + PI * i + now - delta # update() adds the delta
+	generator.update(delta, cascades)
 
 
 ## Sea tiles currently shown with the ocean material.

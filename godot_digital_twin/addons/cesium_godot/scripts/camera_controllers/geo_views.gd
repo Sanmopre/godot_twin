@@ -115,6 +115,8 @@ static func _renders(cam: Camera3D) -> bool:
 	if cam is GeoViewCamera and not cam.select_tiles:
 		return false
 	var viewport := cam.get_viewport()
+	if viewport.disable_3d:
+		return false # a window that only shows other viewports; its camera stays the current one (the origin, the sky)
 	if viewport is SubViewport and viewport.render_target_update_mode == SubViewport.UPDATE_DISABLED:
 		return false
 	return true
