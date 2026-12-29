@@ -42,6 +42,10 @@ using namespace godot;
 #include <CesiumGltf/AccessorUtility.h>
 #include <CesiumGltf/AccessorView.h>
 #include <CesiumGltf/ExtensionExtMeshGpuInstancing.h>
+#include <CesiumGltf/ExtensionExtInstanceFeatures.h>
+#include <CesiumGltf/ExtensionExtMeshFeatures.h>
+#include <CesiumGltf/ExtensionModelExtStructuralMetadata.h>
+#include <CesiumGltf/PropertyTableView.h>
 #include <CesiumGltfContent/GltfUtilities.h>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -593,27 +597,215 @@ void read_vertex_colors(const Model& model, const Accessor& accessor, int64_t ve
 struct PrimitiveInstance {
 	const MeshPrimitive* primitive;
 	glm::dmat4 transform; // glTF local -> ECEF
+	int32_t feature = -1; // of the instance (-1: the vertices' own)
 };
 
+/// The features of a glTF: the rows of its property tables, and which of them are left out.
+struct FeatureTables {
+	std::vector<int32_t> firstRow; // per property table: its first row in `rows`
+	std::vector<int64_t> count; // per property table
+	std::shared_ptr<TileFeatures> rows;
+	std::vector<bool> hidden; // per row; empty = nothing is hidden
+
+	bool any() const { return rows != nullptr; }
+	bool is_hidden(int32_t row) const { return row >= 0 && static_cast<size_t>(row) < hidden.size() && hidden[row]; }
+	/// The row of a feature id of a table, or -1.
+	int32_t row(int32_t table, double id) const {
+		if (table < 0 || static_cast<size_t>(table) >= firstRow.size() || !(id >= 0.0) || id >= static_cast<double>(count[table])) {
+			return -1;
+		}
+		return firstRow[table] + static_cast<int32_t>(id + 0.5);
+	}
+};
+
+std::string feature_value(const Dictionary& row, const String& property) {
+	return row.has(property) ? std::string(String(row[property]).utf8().get_data()) : std::string();
+}
+
+FeatureTables read_features(const Model& model, const HiddenFeatures* hidden) {
+	FeatureTables result;
+	const auto* metadata = model.getExtension<CesiumGltf::ExtensionModelExtStructuralMetadata>();
+	if (metadata == nullptr || metadata->propertyTables.empty()) {
+		return result;
+	}
+	result.rows = std::make_shared<TileFeatures>();
+	for (const CesiumGltf::PropertyTable& table : metadata->propertyTables) {
+		const int32_t first = static_cast<int32_t>(result.rows->size());
+		result.firstRow.push_back(first);
+		CesiumGltf::PropertyTableView view(model, table);
+		const int64_t count = view.status() == CesiumGltf::PropertyTableViewStatus::Valid ? view.size() : 0;
+		result.count.push_back(count);
+		if (count <= 0) {
+			continue;
+		}
+		result.rows->resize(first + static_cast<size_t>(count));
+		view.forEachProperty([&](const std::string& id, auto property) {
+			using Value = typename std::decay_t<decltype(property.get(0))>::value_type;
+			const String name = String::utf8(id.c_str());
+			if constexpr (CesiumGltf::IsMetadataString<Value>::value || CesiumGltf::IsMetadataScalar<Value>::value || CesiumGltf::IsMetadataBoolean<Value>::value) {
+				if (property.status() != CesiumGltf::PropertyTablePropertyViewStatus::Valid) {
+					return;
+				}
+				for (int64_t i = 0; i < count && i < property.size(); ++i) {
+					const auto value = property.get(i);
+					if (!value) {
+						continue; // the property's "no data"
+					}
+					Dictionary& row = (*result.rows)[first + static_cast<size_t>(i)];
+					if constexpr (CesiumGltf::IsMetadataString<Value>::value) {
+						row[name] = String::utf8(value->data(), static_cast<int64_t>(value->size()));
+					} else if constexpr (CesiumGltf::IsMetadataBoolean<Value>::value) {
+						row[name] = static_cast<bool>(*value);
+					} else if constexpr (std::is_floating_point_v<Value>) {
+						row[name] = static_cast<double>(*value);
+					} else {
+						row[name] = static_cast<int64_t>(*value);
+					}
+				}
+			}
+		});
+	}
+	if (hidden != nullptr && !hidden->values.empty()) {
+		const String property = String::utf8(hidden->property.c_str());
+		result.hidden.resize(result.rows->size());
+		for (size_t i = 0; i < result.rows->size(); ++i) {
+			result.hidden[i] = hidden->values.count(feature_value((*result.rows)[i], property)) != 0;
+		}
+	}
+	return result;
+}
+
+/// The numbers of a SCALAR accessor (feature ids), or empty.
+std::vector<double> read_scalars(const Model& model, const Accessor* accessor) {
+	std::vector<double> out;
+	if (accessor == nullptr || accessor->type != Accessor::Type::SCALAR) {
+		return out;
+	}
+	CesiumGltf::createAccessorView(model, *accessor, [&](const auto& view) {
+		using Element = std::decay_t<decltype(view[0])>;
+		if constexpr (std::is_same_v<Element, AccessorTypes::SCALAR<float>> || std::is_same_v<Element, AccessorTypes::SCALAR<uint8_t>> ||
+				std::is_same_v<Element, AccessorTypes::SCALAR<uint16_t>> || std::is_same_v<Element, AccessorTypes::SCALAR<uint32_t>>) {
+			if (view.status() != AccessorViewStatus::Valid) {
+				return;
+			}
+			out.resize(static_cast<size_t>(view.size()));
+			for (int64_t i = 0; i < view.size(); ++i) {
+				out[i] = static_cast<double>(view[i].value[0]);
+			}
+		}
+	});
+	return out;
+}
+
+/// The feature row of each vertex of a primitive, or empty when it has none.
+std::vector<int32_t> primitive_features(const Model& model, const MeshPrimitive& primitive, const FeatureTables& tables, int64_t vertexCount) {
+	std::vector<int32_t> out;
+	const auto* ext = tables.any() ? primitive.getExtension<CesiumGltf::ExtensionExtMeshFeatures>() : nullptr;
+	if (ext == nullptr) {
+		return out;
+	}
+	for (const CesiumGltf::FeatureId& set : ext->featureIds) {
+		if (set.propertyTable < 0) {
+			continue;
+		}
+		std::vector<double> ids;
+		if (set.attribute.has_value()) {
+			auto it = primitive.attributes.find("_FEATURE_ID_" + std::to_string(*set.attribute));
+			ids = it == primitive.attributes.end() ? ids : read_scalars(model, Model::getSafe(&model.accessors, it->second));
+			if (static_cast<int64_t>(ids.size()) != vertexCount) {
+				continue;
+			}
+		} else if (set.texture.has_value()) {
+			continue; // ids in textures are not read
+		}
+		out.resize(static_cast<size_t>(vertexCount));
+		for (int64_t i = 0; i < vertexCount; ++i) {
+			const double id = ids.empty() ? static_cast<double>(i) : ids[i]; // neither: the vertex's number
+			out[i] = set.nullFeatureId.has_value() && id == static_cast<double>(*set.nullFeatureId) ? -1 : tables.row(set.propertyTable, id);
+		}
+		break;
+	}
+	return out;
+}
+
+/// The feature row of each instance of a node with EXT_mesh_gpu_instancing, or empty when they have none.
+std::vector<int32_t> instance_features(const Model& model, const CesiumGltf::Node& node, const FeatureTables& tables, size_t count) {
+	std::vector<int32_t> out;
+	const auto* ext = tables.any() ? node.getExtension<CesiumGltf::ExtensionExtInstanceFeatures>() : nullptr;
+	const auto* instancing = node.getExtension<ExtensionExtMeshGpuInstancing>();
+	if (ext == nullptr || instancing == nullptr) {
+		return out;
+	}
+	for (const CesiumGltf::ExtensionExtInstanceFeaturesFeatureId& set : ext->featureIds) {
+		if (!set.propertyTable.has_value()) {
+			continue;
+		}
+		const int32_t table = static_cast<int32_t>(*set.propertyTable);
+		std::vector<double> ids;
+		if (set.attribute.has_value()) {
+			auto it = instancing->attributes.find("_FEATURE_ID_" + std::to_string(*set.attribute));
+			ids = it == instancing->attributes.end() ? ids : read_scalars(model, Model::getSafe(&model.accessors, it->second));
+			if (ids.size() < count) {
+				continue;
+			}
+		}
+		out.resize(count);
+		for (size_t i = 0; i < count; ++i) {
+			const double id = ids.empty() ? static_cast<double>(i) : ids[i];
+			out[i] = set.nullFeatureId.has_value() && id == static_cast<double>(*set.nullFeatureId) ? -1 : tables.row(table, id);
+		}
+		break;
+	}
+	return out;
+}
+
 /// Bakes one glTF primitive, transformed by `local`, into the matching surface of
-/// `surfaces` (same material and vertex layout), creating it if needed.
-void bake_primitive(const Model& model, const MeshPrimitive& primitive, const glm::dmat4& local, std::vector<TileSurfaceData>& surfaces, std::vector<uint32_t>& indices) {
+/// `surfaces` (same material and vertex layout), creating it if needed. Hidden features (FeatureTables) are left out.
+/// `feature` is the feature of the whole primitive (an instance), -1 = its vertices' own.
+void bake_primitive(const Model& model, const MeshPrimitive& primitive, const glm::dmat4& local, std::vector<TileSurfaceData>& surfaces, std::vector<uint32_t>& indices, const FeatureTables& tables, int32_t feature = -1) {
 	PositionAccessorType positions = getPositionAccessorView(model, primitive);
 	if (positions.status() != AccessorViewStatus::Valid || positions.size() == 0) {
 		return;
 	}
-	const int64_t vertexCount = positions.size();
-	if (!read_indices(model, primitive, vertexCount, indices) || indices.empty()) {
+	const int64_t sourceCount = positions.size();
+	if (!read_indices(model, primitive, sourceCount, indices) || indices.empty()) {
 		return;
 	}
+	std::vector<int32_t> features = feature >= 0 ? std::vector<int32_t>(sourceCount, feature) : primitive_features(model, primitive, tables, sourceCount);
+	// Without the hidden features: their triangles go, and the vertices only they used
+	std::vector<uint32_t> kept; // the vertices that stay; empty = all of them
+	if (std::any_of(features.begin(), features.end(), [&](int32_t f) { return tables.is_hidden(f); })) {
+		const size_t corners = godot_primitive_type(primitive.mode) == Mesh::PRIMITIVE_TRIANGLES ? 3 : (godot_primitive_type(primitive.mode) == Mesh::PRIMITIVE_LINES ? 2 : 1);
+		std::vector<uint32_t> number(static_cast<size_t>(sourceCount), UINT32_MAX);
+		size_t out = 0;
+		for (size_t i = 0; i + corners <= indices.size(); i += corners) {
+			if (tables.is_hidden(features[indices[i]])) {
+				continue;
+			}
+			for (size_t c = 0; c < corners; ++c) {
+				uint32_t& n = number[indices[i + c]];
+				if (n == UINT32_MAX) {
+					n = static_cast<uint32_t>(kept.size());
+					kept.push_back(indices[i + c]);
+				}
+				indices[out++] = n;
+			}
+		}
+		indices.resize(out);
+		if (kept.empty()) {
+			return;
+		}
+	}
+	const int64_t vertexCount = kept.empty() ? sourceCount : static_cast<int64_t>(kept.size());
+	auto from = [&](int64_t i) { return kept.empty() ? i : static_cast<int64_t>(kept[i]); };
 
 	NormalAccessorType normals = getNormalAccessorView(model, primitive);
-	const bool hasNormals = normals.status() == AccessorViewStatus::Valid && normals.size() == vertexCount;
+	const bool hasNormals = normals.status() == AccessorViewStatus::Valid && normals.size() == sourceCount;
 	TexCoordAccessorType uv0 = getTexCoordAccessorView(model, primitive, 0);
-	const bool hasUv0 = std::visit(CountFromAccessor{}, uv0) == vertexCount &&
+	const bool hasUv0 = std::visit(CountFromAccessor{}, uv0) == sourceCount &&
 			std::visit(StatusFromAccessor{}, uv0) == AccessorViewStatus::Valid;
 	TexCoordAccessorType uv1 = getTexCoordAccessorView(model, primitive, 1);
-	const bool hasUv1 = std::visit(CountFromAccessor{}, uv1) == vertexCount &&
+	const bool hasUv1 = std::visit(CountFromAccessor{}, uv1) == sourceCount &&
 			std::visit(StatusFromAccessor{}, uv1) == AccessorViewStatus::Valid;
 	// COLOR_0 is linear in glTF. Godot treats vertex colors as linear too
 	// (unless FLAG_SRGB_VERTEX_COLOR is set), so pass them through unchanged.
@@ -622,7 +814,7 @@ void bake_primitive(const Model& model, const MeshPrimitive& primitive, const gl
 	if (colorIt != primitive.attributes.end()) {
 		const Accessor* accessor = Model::getSafe(&model.accessors, colorIt->second);
 		if (accessor != nullptr) {
-			read_vertex_colors(model, *accessor, vertexCount, colors);
+			read_vertex_colors(model, *accessor, sourceCount, colors);
 		}
 	}
 	const bool hasColors = !colors.empty();
@@ -631,7 +823,7 @@ void bake_primitive(const Model& model, const MeshPrimitive& primitive, const gl
 	if (hasNormals && tangentIt != primitive.attributes.end()) {
 		if (const Accessor* accessor = Model::getSafe(&model.accessors, tangentIt->second)) {
 			tangents.emplace(model, *accessor);
-			if (tangents->status() != AccessorViewStatus::Valid || tangents->size() != vertexCount) {
+			if (tangents->status() != AccessorViewStatus::Valid || tangents->size() != sourceCount) {
 				tangents.reset();
 			}
 		}
@@ -670,7 +862,7 @@ void bake_primitive(const Model& model, const MeshPrimitive& primitive, const gl
 	surface->vertices.resize(baseVertex + vertexCount);
 	Vector3* outVertices = surface->vertices.ptrw() + baseVertex;
 	for (int64_t i = 0; i < vertexCount; ++i) {
-		const auto& v = positions[i].value;
+		const auto& v = positions[from(i)].value;
 		const glm::dvec3 pos(local * glm::dvec4(v[0], v[1], v[2], 1.0));
 		outVertices[i] = Vector3(pos.x, pos.y, pos.z);
 	}
@@ -678,7 +870,7 @@ void bake_primitive(const Model& model, const MeshPrimitive& primitive, const gl
 		surface->normals.resize(baseVertex + vertexCount);
 		Vector3* outNormals = surface->normals.ptrw() + baseVertex;
 		for (int64_t i = 0; i < vertexCount; ++i) {
-			const auto& n = normals[i].value;
+			const auto& n = normals[from(i)].value;
 			glm::dvec3 normal = normalMatrix * glm::dvec3(n[0], n[1], n[2]);
 			const double len = glm::length(normal);
 			normal = len > 0.0 ? normal / len : glm::dvec3(0.0, 0.0, 1.0);
@@ -689,7 +881,7 @@ void bake_primitive(const Model& model, const MeshPrimitive& primitive, const gl
 		surface->tangents.resize((baseVertex + vertexCount) * 4);
 		float* outTangents = surface->tangents.ptrw() + baseVertex * 4;
 		for (int64_t i = 0; i < vertexCount; ++i) {
-			const auto& t = (*tangents)[i].value;
+			const auto& t = (*tangents)[from(i)].value;
 			glm::dvec3 tangent = linear * glm::dvec3(t[0], t[1], t[2]);
 			const double len = glm::length(tangent);
 			tangent = len > 0.0 ? tangent / len : glm::dvec3(1.0, 0.0, 0.0);
@@ -703,7 +895,7 @@ void bake_primitive(const Model& model, const MeshPrimitive& primitive, const gl
 		out.resize(baseVertex + vertexCount);
 		Vector2* outUvs = out.ptrw() + baseVertex;
 		for (int64_t i = 0; i < vertexCount; ++i) {
-			std::optional<glm::dvec2> uv = std::visit(TexCoordFromAccessor{ i }, view);
+			std::optional<glm::dvec2> uv = std::visit(TexCoordFromAccessor{ from(i) }, view);
 			outUvs[i] = uv ? Vector2(uv->x, uv->y) : Vector2();
 		}
 	};
@@ -717,7 +909,14 @@ void bake_primitive(const Model& model, const MeshPrimitive& primitive, const gl
 		surface->colors.resize(baseVertex + vertexCount);
 		Color* outColors = surface->colors.ptrw() + baseVertex;
 		for (int64_t i = 0; i < vertexCount; ++i) {
-			outColors[i] = colors[i];
+			outColors[i] = colors[from(i)];
+		}
+	}
+
+	if (!features.empty()) {
+		surface->features.resize(static_cast<size_t>(baseVertex), -1); // of the primitives before it, which had none
+		for (int64_t i = 0; i < vertexCount; ++i) {
+			surface->features.push_back(features[from(i)]);
 		}
 	}
 
@@ -905,7 +1104,9 @@ struct InstancedNode {
 /// instanced nodes) or flattened (with its instances, possibly none).
 struct NodeState {
 	int64_t instancedIndex = -1;
+	bool hidden = false; // every instance is a hidden feature
 	std::vector<glm::dmat4> instances;
+	std::vector<int32_t> features; // per instance, or empty
 };
 
 } // namespace
@@ -1012,6 +1213,10 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 	glm::dmat4 rootTransform = CesiumGltfContent::GltfUtilities::applyRtcCenter(model, tileTransform);
 	rootTransform = CesiumGltfContent::GltfUtilities::applyGltfUpAxisTransform(model, rootTransform);
 
+	const FeatureTables tables = read_features(model, options.hidden.get());
+	data->features = tables.rows;
+	data->hidden = options.hidden;
+
 	std::vector<PrimitiveInstance> primitives; // flattened
 	std::vector<InstancedNode> instancedNodes;
 	std::unordered_map<const CesiumGltf::Node*, NodeState> nodes;
@@ -1021,6 +1226,19 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 		if (it == nodes.end()) {
 			NodeState state;
 			state.instances = read_gpu_instances(gltf, node);
+			state.features = instance_features(gltf, node, tables, state.instances.size());
+			if (!state.features.empty()) {
+				size_t out = 0;
+				for (size_t i = 0; i < state.instances.size(); ++i) {
+					if (!tables.is_hidden(state.features[i])) {
+						state.instances[out] = state.instances[i];
+						state.features[out++] = state.features[i];
+					}
+				}
+				state.hidden = out == 0;
+				state.instances.resize(out);
+				state.features.resize(out);
+			}
 			bool mirrored = false;
 			for (const glm::dmat4& instance : state.instances) {
 				mirrored = mirrored || glm::determinant(glm::dmat3(toEcef * instance)) < 0.0;
@@ -1035,15 +1253,15 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 			it = nodes.emplace(&node, std::move(state)).first;
 		}
 		const NodeState& state = it->second;
-		if (state.instancedIndex >= 0) {
+		if (state.instancedIndex >= 0 || state.hidden) {
 			return; // the prototype is baked from the whole mesh below
 		}
 		if (state.instances.empty()) {
 			primitives.push_back({ &primitive, toEcef });
 			return;
 		}
-		for (const glm::dmat4& instance : state.instances) {
-			primitives.push_back({ &primitive, toEcef * instance });
+		for (size_t i = 0; i < state.instances.size(); ++i) {
+			primitives.push_back({ &primitive, toEcef * state.instances[i], state.features.empty() ? -1 : state.features[i] });
 		}
 	});
 	if (primitives.empty() && instancedNodes.empty()) {
@@ -1102,12 +1320,17 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 
 	std::vector<uint32_t> indices;
 	for (const PrimitiveInstance& p : primitives) {
-		bake_primitive(model, *p.primitive, toAnchor * p.transform, data->surfaces, indices);
+		bake_primitive(model, *p.primitive, toAnchor * p.transform, data->surfaces, indices, tables, p.feature);
 	}
 
 	for (TileSurfaceData& surface : data->surfaces) {
-		surface.rayOnly = surface.materialIndex >= 0 && data->materials[surface.materialIndex].rayOnly;
-		surface.shadowOnly = surface.materialIndex >= 0 && data->materials[surface.materialIndex].shadowOnly;
+		if (surface.materialIndex >= 0) {
+			const TileMaterialData& material = data->materials[surface.materialIndex];
+			surface.rayOnly = material.rayOnly;
+			surface.shadowOnly = material.shadowOnly;
+			surface.rayUv = material.classImage >= 0 && surface.hasUv0;
+			surface.surfaceMaterial = material.surfaceMaterial;
+		}
 	}
 	add_missing_tangents(data->materials, data->surfaces);
 
@@ -1166,7 +1389,7 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 		}
 		PrototypeData prototype;
 		for (const MeshPrimitive& primitive : n.mesh->primitives) {
-			bake_primitive(model, primitive, glm::dmat4(1.0), prototype.surfaces, indices);
+			bake_primitive(model, primitive, glm::dmat4(1.0), prototype.surfaces, indices, FeatureTables());
 		}
 		add_missing_tangents(data->materials, prototype.surfaces);
 		if (prototype.surfaces.empty()) {
@@ -1517,6 +1740,13 @@ Array surface_arrays(const TileSurfaceData& surface) {
 }
 
 } // namespace
+
+bool CesiumGDModelLoader::hides_differently(const TileFeatures& features, const HiddenFeatures* a, const HiddenFeatures* b) {
+	auto hides = [](const HiddenFeatures* hidden, const Dictionary& row) {
+		return hidden != nullptr && !hidden->values.empty() && hidden->values.count(feature_value(row, String::utf8(hidden->property.c_str()))) != 0;
+	};
+	return std::any_of(features.begin(), features.end(), [&](const Dictionary& row) { return hides(a, row) != hides(b, row); });
+}
 
 bool CesiumGDModelLoader::tile_mesh_casts_shadows(const TileBuildData& data) {
 	for (const TileSurfaceData& surface : data.surfaces) {

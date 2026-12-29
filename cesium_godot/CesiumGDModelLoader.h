@@ -37,10 +37,23 @@ class MeshInstance3D;
 #include <godot_cpp/classes/multi_mesh.hpp>
 #include <godot_cpp/variant/aabb.hpp>
 #include <godot_cpp/variant/packed_float32_array.hpp>
+#include <godot_cpp/variant/dictionary.hpp>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
+
+/// The features (EXT_mesh_features, EXT_instance_features) left out of the tiles: those whose `property` in the
+/// property table (EXT_structural_metadata) has one of `values`. Never changed once shared with the load workers.
+struct HiddenFeatures {
+	std::string property;
+	std::unordered_set<std::string> values;
+	bool operator==(const HiddenFeatures& other) const { return values == other.values && (values.empty() || property == other.property); }
+};
+
+/// The rows of a tile's property tables, one after the other: {property name: value (text, number or bool)}.
+using TileFeatures = std::vector<Dictionary>;
 
 /// One Godot surface: every glTF primitive (and GPU instance) that shares a
 /// material and vertex layout, baked into tile-local coordinates.
@@ -61,12 +74,18 @@ struct TileSurfaceData {
 	PackedVector2Array uv1;
 	PackedColorArray colors;
 	PackedInt32Array indices;
+	/// The feature of each vertex (index into TileBuildData::features, -1 = none), or empty when the surface has none.
+	std::vector<int32_t> features;
 	/// Light sprites (TileBuildOptions::lightSprites): a camera-facing quad per lamp of a light material, all four
 	/// vertices at the lamp's centre, UV = the corner (0..1), UV2.x = the lamp's radius (m).
 	bool lightSprites = false;
 	/// glTF material extras.ray_only: part of the ray and collision data, never drawn. A simple stand-in for detail
 	/// that is drawn instanced, which has no ray data of its own (window panes in front of the rooms of a building).
 	bool rayOnly = false;
+	/// Its ray data keeps the texture coordinates (materials with a land-cover class map).
+	bool rayUv = false;
+	/// TileMaterialData::surfaceMaterial of its material.
+	std::string surfaceMaterial;
 	/// glTF material extras.shadow_only: drawn into the shadow maps and nowhere else, and no part of the ray and collision
 	/// data. It stands in for surfaces with extras.shadow_stand_in, which then cast no shadow of their own.
 	bool shadowOnly = false;
@@ -178,6 +197,10 @@ struct TileBuildData {
 	PackedVector3Array collisionFaces;
 	/// Ray-query data of the tile mesh, when TileBuildOptions::rayData is set.
 	std::shared_ptr<const TileRayData> rayData;
+	/// The tile's features, or null when it has none.
+	std::shared_ptr<const TileFeatures> features;
+	/// What was left out when the tile was built (null = nothing).
+	std::shared_ptr<const HiddenFeatures> hidden;
 };
 
 struct TileBuildOptions {
@@ -196,6 +219,8 @@ struct TileBuildOptions {
 	/// Adds a light sprite surface per light material surface (glTF material extras.light): one quad per lamp
 	/// (connected triangles), drawn by a shader that keeps it a few pixels wide at any distance, with a glow.
 	bool lightSprites = false;
+	/// The features to leave out (null = none).
+	std::shared_ptr<const HiddenFeatures> hidden;
 };
 
 class CesiumGDModelLoader {
@@ -207,6 +232,9 @@ public:
 	/// RTC center, up axis) and bakes every primitive into tile-local float
 	/// vertices, in double precision. tileTransform is the 3D Tiles tile transform.
 	static std::unique_ptr<TileBuildData> build_tile_data(const CesiumGltf::Model& model, const glm::dmat4& tileTransform, const TileBuildOptions& options = {});
+
+	/// Whether two sets of hidden features differ for a tile with these features.
+	static bool hides_differently(const TileFeatures& features, const HiddenFeatures* a, const HiddenFeatures* b);
 
 	/// How the tile meshes cast shadows: off when every drawn surface opts out (TileMaterialData::castShadows). Meshes of
 	/// shadow-only surfaces have their own setting, see create_tile_meshes.
