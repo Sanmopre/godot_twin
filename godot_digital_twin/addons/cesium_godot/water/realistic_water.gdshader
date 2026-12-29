@@ -8,9 +8,11 @@
 //   world-space UVs would slide as the camera moves.
 // - The tangent frame is built from screen-space derivatives of the UV: tiles have no tangents.
 // - Rivers: the waves move along the flow direction in UV2 (two-phase flow map). UV2 = (0, 0) on lakes.
-// - water_colour / water_colour_mix: a lit body colour over the refraction. The tiles have no
-//   bathymetry (the terrain is 0.3 m under the surface), so depth-based absorption cannot colour
-//   the water by itself.
+// - water_colour / water_colour_mix: a lit body colour over the refraction, for tiles without a bed (the
+//   terrain is 0.3 m under the surface there, so depth cannot colour the water).
+// - Water with a bed (tiler: COLOR alpha below 1, the share of the bed the water hides): the colour comes from the real
+//   depth. The bed shows through at the shore and fades with `turbidity`; from far away the depth of the vertices is used.
+// - White water: where a river falls (length of UV2 above 1) foam runs with the flow.
 // - edge_effect switches the depth-based shore foam/fade off by default, for the same reason.
 // - height displacement is off by default (water tiles are not finely subdivided).
 shader_type spatial;
@@ -23,6 +25,19 @@ uniform float absorptionmultiplier = 1.0;
 /// Lit colour of the water body, mixed over the refraction.
 uniform vec3 water_colour : source_color = vec3(0.05, 0.17, 0.21);
 uniform float water_colour_mix : hint_range(0.0, 1.0, 0.01) = 0.85;
+
+group_uniforms depth;
+/// Share of the bed that a metre of water hides: 1 - exp(-turbidity). x: lakes and reservoirs, y: rivers.
+uniform vec2 turbidity = vec2(0.45, 0.9);
+/// Lit colour of deep and of shallow water in lakes and reservoirs, and of rivers.
+uniform vec3 deep_colour : source_color = vec3(0.09, 0.21, 0.25);
+uniform vec3 shallow_colour : source_color = vec3(0.22, 0.35, 0.31);
+uniform vec3 river_colour : source_color = vec3(0.24, 0.30, 0.21);
+/// What a metre of river water leaves of the light from the bed (lakes: absorptioncolour).
+uniform vec3 river_absorption : source_color = vec3(0.88, 0.88, 0.76);
+/// Between these distances (m) the depth of the vertices takes over from the depth on the screen, which follows the terrain's level of detail.
+uniform vec2 depth_far = vec2(1500.0, 4000.0);
+uniform vec3 foam_colour : source_color = vec3(0.86, 0.88, 0.87);
 
 group_uniforms material;
 uniform float AirIOR = 1.0;
@@ -51,7 +66,8 @@ uniform float flow_cycle = 4.0;
 varying vec2 position;
 varying vec3 wposition;
 varying vec2 metres; // UV: metres east, north
-varying vec2 flow;   // UV2: unit flow direction, (0, 0) on standing water
+varying vec2 flow;   // UV2: flow direction, length 1 + share of white water; (0, 0) on standing water
+varying float cover; // COLOR alpha: share of the bed the water hides there; 1 without a bed
 
 group_uniforms refraction;
 uniform int refraction_type : hint_enum("None", "Simple", "Traced") = 1;
@@ -84,6 +100,7 @@ float schlickfresnel(float ior1, float ior2, vec3 view, vec3 norm) {
 void vertex() {
 	metres = UV;
 	flow = UV2;
+	cover = COLOR.a;
 	position = metres;
 	UV = metres * samplerscale + (sampler1speed * TIME);
 	UV2 = metres * samplerscale + (sampler2speed * TIME);
@@ -291,14 +308,24 @@ void fragment() {
 	binormal *= frame_scale;
 
 	vec2 normmap;
+	float white = 0.0; // foam
 	if (dot(flow, flow) > 0.25) {
 		// Rivers: two phases offset along the flow, crossfaded, so the pattern moves
 		// downstream without stretching over time
 		float t0 = fract(TIME / flow_cycle);
 		float t1 = fract(TIME / flow_cycle + 0.5);
-		vec2 dir = normalize(flow) * flow_speed * flow_cycle;
+		float rush = clamp(length(flow) - 1.0, 0.0, 1.0);
+		vec2 dir = normalize(flow) * flow_speed * (1.0 + 2.0 * rush) * flow_cycle;
 		float w = abs(t0 * 2.0 - 1.0);
 		normmap = mix(sample_normal(metres - dir * t0), sample_normal(metres - dir * t1 + vec2(17.3, 5.1)), w);
+		if (rush > 0.01) {
+			// patches a few metres wide, frayed by finer ones
+			vec2 grain = mix(sample_normal((metres - dir * t0) * 3.0), sample_normal((metres - dir * t1) * 3.0 + vec2(3.1, 9.7)), w);
+			float ragged = 0.5 + (normmap.x + normmap.y - 1.0) * 1.1 + (grain.x + grain.y - 1.0) * 0.7;
+			float least = mix(0.8, 0.4, rush);
+			white = smoothstep(least - 0.1, least + 0.35, ragged) * smoothstep(0.0, 0.15, rush) * 0.9;
+			normmap = mix(normmap, 0.5 + (normmap - 0.5) * 2.5, rush);
+		}
 	} else {
 		normmap = sample_normal(metres);
 	}
@@ -319,11 +346,32 @@ void fragment() {
 
 		refraction(NORMAL, VERTEX, normmap, false, PROJECTION_MATRIX, tangent, binormal, SCREEN_UV, VIEWPORT_SIZE, EMISSION);
 		EMISSION *= 1.0 - fres;
-		// Body colour (no bathymetry in the tiles): lit, over the refraction
-		EMISSION *= 1.0 - water_colour_mix;
-		ALBEDO = water_colour * water_colour_mix * (1.0 - fres);
+		float hides = water_colour_mix;
+		vec3 body = water_colour;
+		if (cover < 0.995) {
+			bool river = dot(flow, flow) > 0.25;
+			float murk = river ? turbidity.y : turbidity.x;
+			float from_above = clamp(dot(onorm, VIEW), 0.0, 1.0);
+			// depth straight down, then the way the light bent into the water takes through it
+			float depth = max(depth_diff, 0.0) * length(VERTEX) / selfdepth * from_above;
+			float below = sqrt(1.0 - (1.0 - from_above * from_above) / (IOR * IOR));
+			float seen = 1.0 - exp(-murk * depth / below);
+			hides = mix(seen, cover, smoothstep(depth_far.x, depth_far.y, length(VERTEX)));
+			if (river) {
+				EMISSION *= pow(river_absorption / absorptioncolour, vec3(clamp(depth_diff * absorptionmultiplier, 0.0, 8.0)));
+			}
+			body = river ? river_colour : mix(shallow_colour, deep_colour, smoothstep(0.3, 1.0, hides));
+		}
+		// The water's own colour, lit, over what shows through it
+		EMISSION *= 1.0 - hides;
+		ALBEDO = body * hides * (1.0 - fres);
 		// SSR
 		reflection(NORMAL, VERTEX, PROJECTION_MATRIX, EMISSION, SPECULAR);
+		if (white > 0.0) {
+			ALBEDO = mix(ALBEDO, foam_colour, white);
+			EMISSION *= 1.0 - white;
+			ROUGHNESS = mix(ROUGHNESS, 0.9, white);
+		}
 		// EDGE EFFECT
 
 		float distfromedge = depth_diff * dot(normalize(NORMAL), normalize(-VERTEX)) / VIEW.z;
