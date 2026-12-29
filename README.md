@@ -78,6 +78,7 @@ godot --path .            # or open test_project/project.godot in the editor
 # Headless smoke test (exit code 0 = tiles loaded and visible):
 godot --headless --path . --script res://tests/smoke_local_tileset.gd
 godot --headless --path . --script res://tests/test_multiview.gd   # multi-view cameras
+godot --headless --path . --script res://tests/test_shadow_shapes.gd # merged, simplified shadow casters
 godot --headless --path . --script res://tests/test_lod_fade.gd    # soft changes between levels of detail
 godot --path . --audio-driver Dummy --resolution 64x64 --script res://tests/test_bounced_light.gd    # bounced light (needs a window)
 godot --headless --path . --script res://tests/test_night_lamps.gd  # street lamps at night
@@ -147,6 +148,8 @@ Set them before the tileset loads. At every load the server is asked whether the
 `https://name:password@host/...` logs in with basic authentication. A tileset from the web cannot load files of this computer.
 
 Instanced content (`EXT_mesh_gpu_instancing`, e.g. trees) is drawn with one shared mesh per model and a `MultiMeshInstance3D` per square cell of each tile. `instancing_mode` switches back to baking every instance into the tile mesh (`Flatten`), and `instancing_cell_size` sets the cell size (0 = one cell per model and tile). To restyle instanced content from a `set_for_each_tile_func` callback, use `tile.get_instanced_batches()`: a `material_override` on the tile does not reach it.
+
+**Shadow shapes and coarser levels** (`shadow_shapes`, `instance_levels`, both on). The sun's shadow map draws every caster in up to four cascades, so detailed streets spend most of their triangles there. With `shadow_shapes`, the load worker merges the opaque casters of each tile and of each instanced model into at most two surfaces (single- and double-sided) with positions only, simplified by at most 3 cm, less than a texel of the sharpest cascade, and with coarser levels (Godot's mesh LODs) that are used where they are off by less than about a pixel. They are only in the shadow maps; the drawn surfaces then cast nothing. Cut-out materials (leaves) keep their triangles and picture. With `instance_levels`, detailed opaque surfaces of instanced models get coarser levels too, used where they are off by less than half a pixel. Rays, collision and features know nothing of either. Set them before the tileset loads (`test_project/tests/test_shadow_shapes.gd`).
 
 `lod_fade_seconds` makes the change between levels of detail soft: the new tiles appear pixel by pixel over the old ones, which then disappear the same way, so there is never a hole. It is 0 (off) by default; 0.3 to 0.5 works well. Tiles that enter or leave the view switch at once, and so do water and the light sprites, whose materials are shaders of their own. Set it before the tileset loads. `get_frame_stats()` has the number of tiles on the way in `tiles_fading`.
 

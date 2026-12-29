@@ -3,6 +3,7 @@
 
 #include "Cesium3DTilesSelection/IPrepareRendererResources.h"
 #include "CesiumGltf/ImageAsset.h"
+#include "../Utils/TileDetail.h"
 #include "../Utils/TileResourceCache.h"
 #include <memory>
 #include <string>
@@ -115,6 +116,7 @@ private:
 	/// Shared by every tile of the tileset; lives as long as the cesium-native
 	/// tileset (which owns this object), so free() can always release into it.
 	TileResourceCache m_cache;
+	mutable TileDetailCache m_details;
 };
 
 #endif // !GODOT_PREPARE_RENDER_RESOURCES_H
