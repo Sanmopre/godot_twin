@@ -105,7 +105,11 @@ func _apply_lights() -> void:
 			# Sunlight reaching the camera: reddened and dimmed by the air, zero below the horizon
 			var t := atmosphere.light_transmittance(sun_direction)
 			sun_light.light_color = Color(t.x, t.y, t.z)
-			sun_light.light_energy = atmosphere.display_illuminance(atmosphere.sun_illuminance_lux)
+			sun_light.light_energy = atmosphere.display_illuminance(atmosphere.sun_illuminance_lux) * atmosphere.cloud_sun_share
+			var ap := atmosphere.get_aerial_perspective_effect()
+			if ap != null:
+				ap.sun_share = atmosphere.cloud_sun_share
+				ap.sun_share_nearness = atmosphere.cloud_sun_nearness
 		else:
 			# Fade out between the horizon and sun_off_elevation
 			var fade := clampf((sun_el - sun_off_elevation) / (2.0 - sun_off_elevation), 0.0, 1.0)

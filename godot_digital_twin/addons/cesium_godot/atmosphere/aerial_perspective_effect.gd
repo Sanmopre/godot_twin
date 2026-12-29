@@ -28,7 +28,7 @@ layout(set = 0, binding = 5, std430) restrict readonly buffer View {
 	vec4 settings;      // x max steps, y km per engine metre, z strength, w camera radius (km)
 	vec4 moon;          // xyz engine-space direction to the moon, w moon/sun illuminance ratio
 	vec4 shadow;        // cloud shadow map: xyz centre of its square (engine, on the plane of the lowest cloud base), w side (m)
-	vec4 shadow_settings; // x strength (0 = no cloud shadows), y 1 when the normals are bound
+	vec4 shadow_settings; // x strength (0 = no cloud shadows), y 1 when the normals are bound, z sun_share, w sun_share_nearness
 } v;
 layout(set = 0, binding = 6) uniform sampler2D cloud_shadow;
 layout(set = 0, binding = 7) uniform sampler2D normal_roughness;
@@ -106,9 +106,13 @@ void main() {
 	vec4 c = imageLoad(color_image, id);
 	vec3 sun = normalize(v.sun.xyz);
 	if (!sky && v.shadow_settings.x > 0.0) {
-		// Cloud shadow: the sunlit share of the surface's light, darkened by the clouds' transmittance
-		float tc = cloud_transmittance(world);
-		if (tc < 0.999) {
+		// Cloud shadow: the sunlit share of the surface's light, darkened by the clouds' transmittance. The sun light
+		// already has that of the camera's place (sun_share): only the difference is left. Whether a house shades the
+		// surface is not known here, so near the camera there is no difference: it would darken the shade
+		float has = v.shadow_settings.z;
+		float tc = 1.0 - (1.0 - cloud_transmittance(world)) * v.shadow_settings.x;
+		tc = mix(tc, has, v.shadow_settings.w * (1.0 - smoothstep(80.0, 400.0, distance(world, cam))));
+		if (abs(tc - has) > 0.001) {
 			vec3 pk = o + dir * dist;
 			vec3 up = normalize(pk);
 			vec3 n = up;
@@ -118,8 +122,7 @@ void main() {
 			vec3 ts = transmittance_to_top(length(pk), dot(sun, up));
 			float e_sun = dot(ts, vec3(0.2126, 0.7152, 0.0722)) * max(dot(n, sun), 0.0);
 			float e_sky = p.ambient.x * (0.55 + 0.45 * dot(n, up)) + 1e-5;
-			float share = e_sun / (e_sun + e_sky);
-			c.rgb *= 1.0 - share * (1.0 - tc) * v.shadow_settings.x;
+			c.rgb *= (e_sun * tc + e_sky) / (e_sun * has + e_sky);
 		}
 	}
 	vec3 span = fog_span(o, dir, dist);
@@ -165,6 +168,10 @@ var cloud_shadow_map := RID()
 var cloud_shadow_sampler := RID()
 var cloud_shadow_frame := PackedFloat32Array()
 var cloud_shadow_strength := 0.0
+## The share of the sunlight that the sun light itself has, after the clouds over the camera (Atmosphere.cloud_sun_share),
+## and how much that counts (1 near the ground).
+var sun_share := 1.0
+var sun_share_nearness := 0.0
 var max_steps := 16
 var camera_radius_km := 6361.0
 
@@ -260,7 +267,8 @@ func _render_callback(callback_type: int, render_data: RenderData) -> void:
 			data.append_array(cloud_shadow_frame.slice(0, 4))
 		else:
 			data.append_array([0.0, 0.0, 0.0, 1.0])
-		data.append_array([cloud_shadow_strength if shadows else 0.0, 1.0 if normals else 0.0, 0.0, 0.0])
+		data.append_array([cloud_shadow_strength if shadows else 0.0, 1.0 if normals else 0.0,
+				sun_share, sun_share_nearness])
 		var bytes := data.to_byte_array()
 		_rd.buffer_update(_view_buffer, 0, bytes.size(), bytes)
 

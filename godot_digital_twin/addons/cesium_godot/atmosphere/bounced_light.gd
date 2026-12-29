@@ -425,7 +425,8 @@ func _start_if_needed(eye: Camera3D, place: Vector3, delta: float) -> void:
 	_last[&"tiles_now"] = tiles
 	var first: bool = not _last.has(&"near")
 	var moved := first or place.distance_to(_last.near) > maxf(volume_distance, high * 0.2)
-	var light: bool = first or sun.angle_to(_last.sun) > deg_to_rad(sun_step) or absf(night - float(_last.night)) > 0.08
+	var light: bool = first or sun.angle_to(_last.sun) > deg_to_rad(sun_step) or absf(night - float(_last.night)) > 0.08 \
+			or absf(_sun_share() - float(_last.sun_share)) > 0.15
 	# While tiles load: now and then; once more when they are all there
 	var loaded: bool = not first and tiles != _last.tiles and (_quiet > 0.5 or _since > 5.0)
 	var mirror: bool = reflections and (first or place.distance_to(_last.mirror) > maxf(mirror_distance, high * 0.15))
@@ -437,6 +438,7 @@ func _start_if_needed(eye: Camera3D, place: Vector3, delta: float) -> void:
 		_last[&"tiles"] = tiles
 		_last[&"sun"] = sun
 		_last[&"night"] = night
+		_last[&"sun_share"] = _sun_share()
 		_start(eye, place, high, true, reflections)
 	elif mirror:
 		_start(eye, place, high, false, true)
@@ -619,8 +621,6 @@ func _publish(delta: float) -> void:
 		RenderingServer.global_shader_parameter_set([&"bounced_light_near", &"bounced_light_far"][v],
 				Vector4(c.x, c.y, c.z, VOXEL[v] * Shaders.PROBE_STEP) if c.is_finite() else Vector4.ZERO)
 	var exposure := _exposure()
-	# The pictures have no shadows of clouds
-	var clouds := lerpf(0.3, 1.0, clampf(atmosphere.cloud_sun_transmittance, 0.0, 1.0)) if atmosphere != null else 1.0
 	var places := [Vector4.ZERO, Vector4.ZERO, Vector4.ZERO, Vector4.ZERO]
 	var layers := 0
 	var newest := 1.0
@@ -628,16 +628,22 @@ func _publish(delta: float) -> void:
 		for i in _mirrors.size():
 			var m := _mirrors[i]
 			m.age += delta
-			places[i] = Vector4(m.place.x, m.place.y, m.place.z, clouds * exposure / m.exposure)
+			places[i] = Vector4(m.place.x, m.place.y, m.place.z, exposure / m.exposure)
 			layers |= m.layer << (i * 2)
 		if _mirrors.size() > 1 and blend_seconds > 0.0:
 			newest = clampf(_mirrors[0].age / blend_seconds, 0.0, 1.0)
 	RenderingServer.global_shader_parameter_set(&"bounced_light_mirror_places", Projection(places[0], places[1], places[2], places[3]))
-	RenderingServer.global_shader_parameter_set(&"bounced_light_scale", Vector4(clouds * exposure / _probe_exposure, strength, newest, layers))
+	RenderingServer.global_shader_parameter_set(&"bounced_light_scale", Vector4(exposure / _probe_exposure, strength, newest, layers))
 
 
+## What the brightness of the pictures goes with: the exposure, and the clouds before the sun (what sunlit walls give
+## back is most of the light, the rest is from the sky).
 func _exposure() -> float:
-	return maxf(atmosphere.exposure, 1e-12) if atmosphere != null else 1.0
+	return maxf(atmosphere.exposure, 1e-12) * lerpf(0.3, 1.0, _sun_share()) if atmosphere != null else 1.0
+
+
+func _sun_share() -> float:
+	return atmosphere.cloud_sun_share if atmosphere != null else 1.0
 
 
 ## Towards the sun, or the moon at night, in the frame of the probes.

@@ -118,6 +118,11 @@ const TWILIGHT_LOG_LUX := [[-18.0, -3.3], [-15.0, -3.0], [-12.0, -2.1], [-10.0, 
 var ground_glow_luminance := 0.0
 ## Clouds' transmittance of the sunlight at the camera (1 = clear), set by VolumetricClouds (exposure).
 var cloud_sun_transmittance := 1.0
+## The share of the sunlight that the clouds leave right here, set by VolumetricClouds: near the ground the sun light
+## itself is dimmed by it (CelestialLights), so that places shaded by houses do not lose it a second time.
+var cloud_sun_share := 1.0
+## 1 = the camera is near the ground (cloud_sun_share is in use), 0 = high up.
+var cloud_sun_nearness := 0.0
 ## Illuminance (lux) of artificial light around the camera, set by NightLights (exposure).
 var artificial_illuminance_lux := 0.0
 

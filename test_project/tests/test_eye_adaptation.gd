@@ -1,6 +1,6 @@
 extends SceneTree
 ## Headless test of addons/cesium_godot/atmosphere/eye_adaptation.gd: slow frames must not make the brightness jump
-## past where it goes. Repeats the engine's step (luminance_reduce.glsl): measured + (mean - measured) * speed * time.
+## past where it goes, and clouds over a street must not darken it. Repeats the engine's step (luminance_reduce.glsl): measured + (mean - measured) * speed * time.
 ##
 ##   godot --headless --path test_project --script res://tests/test_eye_adaptation.gd
 
@@ -20,6 +20,16 @@ func _initialize() -> void:
 			level = next
 	if not is_equal_approx(eye.frame_speed(1.0 / 60.0), eye.speed):
 		printerr("the speed at 60 images a second changed")
+		ok = false
+	# Clouds over a street count like blue sky (EyeMeter.result: ground, sky, sky with the limit, share of ground) ...
+	var blue: float = eye.metered_level(Vector4(0.04, 0.1, 0.1, 0.7))
+	var clouds: float = eye.metered_level(Vector4(0.04, 0.8, 0.1, 0.7))
+	if not is_equal_approx(blue, clouds):
+		printerr("a street under clouds is measured as %.3f, under blue sky as %.3f" % [clouds, blue])
+		ok = false
+	# ... but in an image of clouds they keep their brightness, and bright ground counts as it is
+	if eye.metered_level(Vector4(0.04, 0.8, 0.1, 0.05)) < 0.7 or eye.metered_level(Vector4(0.4, 0.1, 0.1, 0.9)) < 0.35:
+		printerr("bright images are measured too dark")
 		ok = false
 	eye.free()
 	print("eye adaptation: ", "ok" if ok else "FAILED")
