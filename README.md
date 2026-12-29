@@ -79,8 +79,10 @@ godot --path .            # or open test_project/project.godot in the editor
 godot --headless --path . --script res://tests/smoke_local_tileset.gd
 godot --headless --path . --script res://tests/test_multiview.gd   # multi-view cameras
 godot --headless --path . --script res://tests/test_lod_fade.gd    # soft changes between levels of detail
+godot --path . --audio-driver Dummy --resolution 64x64 --script res://tests/test_bounced_light.gd    # bounced light (needs a window)
 godot --headless --path . --script res://tests/test_night_lamps.gd  # street lamps at night
 godot --headless --path . --script res://tests/test_packed_pieces.gd  # pieces shared by tiles, in packed files
+godot --headless --path . --script res://tests/test_shadow_stand_in.gd  # simple trees cast the shadows of detailed ones
 godot --headless --path . --script res://tests/test_eye_adaptation.gd  # brightness does not flicker with slow frames
 godot --path . res://scenes/multiview_demo.tscn                     # multi-view demo
 ```
@@ -145,7 +147,7 @@ Instanced content (`EXT_mesh_gpu_instancing`, e.g. trees) is drawn with one shar
 
 `lod_fade_seconds` makes the change between levels of detail soft: the new tiles appear pixel by pixel over the old ones, which then disappear the same way, so there is never a hole. It is 0 (off) by default; 0.3 to 0.5 works well. Tiles that enter or leave the view switch at once, and so do water and the light sprites, whose materials are shaders of their own. Set it before the tileset loads. `get_frame_stats()` has the number of tiles on the way in `tiles_fading`.
 
-Materials use the glTF base colour, normal, metallic-roughness, occlusion and emissive textures, all sampled with the first UV set. Surfaces with a normal map that come without tangents get them while loading. KTX2 textures stay compressed in video memory in a format the GPU has (BC7, BC1/BC3, ETC2 or ASTC), and tiles that refer to the same image file share one texture, also while they load. A material with `extras.ray_only = true` is never drawn but takes part in `raycast()`: a simple stand-in for instanced detail, which has no ray data of its own.
+Materials use the glTF base colour, normal, metallic-roughness, occlusion and emissive textures, all sampled with the first UV set. Surfaces with a normal map that come without tangents get them while loading. KTX2 textures stay compressed in video memory in a format the GPU has (BC7, BC1/BC3, ETC2 or ASTC), and tiles that refer to the same image file share one texture, also while they load. A material with `extras.ray_only = true` is never drawn but takes part in `raycast()`: a simple stand-in for instanced detail, which has no ray data of its own. A material with `extras.shadow_only = true` is only drawn into the shadow maps, with its picture cutting out the shadow; surfaces with `extras.shadow_stand_in = true` leave their shadow to it. In the file it is fully transparent (alpha 0, `BLEND`), so other viewers show nothing.
 
 Surfaces whose glTF material has `extras.water = true` (the water layer) take the tileset's **`water_material`** instead of the glTF material. The addon ships `addons/cesium_godot/water/realistic_water_material.tres`: smallcableboi's [realistic water shader](https://godotshaders.com/shader/realistic-water-with-traced-and-simple-reflection-and-refraction-v2/) (CC0), with screen-space reflection and refraction, adapted to the tile UVs (metres east/north) and to the river flow in `UV2`. The tiles have no depth under the water, so the colour comes from `water_colour` / `water_colour_mix` rather than from depth, and the shore foam (`edge_effect`) is off.
 
@@ -279,7 +281,7 @@ At runtime the `Atmosphere` node:
 | | `adaptation` | 0.65 | 0 = fixed exposure (black nights), 1 = nights as bright as day |
 | | `min_brightness` | 0.03 | Lowest brightness of a white surface at night; 0 = physically dark |
 | | `adaptation_speed` | 1.5 | Eye adaptation speed (1/s); 0 = instant |
-| | `ambient_scale` | 1 | Sky light on surfaces; a little over 1 stands for the light that sunlit walls and paving throw into shaded streets |
+| | `ambient_scale` | 1 | Sky light on surfaces; a little over 1 stands for the light that sunlit walls and paving throw into shaded streets (leave it at 1 with **BouncedLight**) |
 | | `exposure_override` | 0 | If > 0, fixed exposure in display units per lux |
 | Display | `sun_disk_scale` | 0.02 | Brightness of the sun disk (1 = physical, blinding) |
 | | `star_brightness` | 1 | Star brightness multiplier |
@@ -295,8 +297,9 @@ The haze is part of the air (its LUTs are rebuilt when it changes): the sky, the
 
 The air itself (Rayleigh, Mie, ozone, ground albedo, thickness) is in the `AtmosphereParameters` resource.
 
-Two more nodes work with it:
+Three more nodes work with it:
 - **EyeAdaptation** (`atmosphere`, `camera`) brightens the image of one camera by up to `max_gain` when most of it is dark, by day only: the Atmosphere exposes for ground in the sun, which leaves a narrow street in the shade almost black. It uses the camera's automatic exposure, so what is rendered, and what the sensors read, stays the same.
+- **BouncedLight** (`atmosphere`, `georeference`, `tileset`, `camera`) adds the light that sunlit surfaces throw at each other, the share of the sky that each place sees, and windows that reflect the street. It is worked out around the camera while the scene runs (nothing baked), and works with the floating origin, which Godot's SDFGI does not. See the head of `atmosphere/bounced_light.gd` for how. Set `ambient_scale` to 1 with it. It changes the shader behind the tiles' `StandardMaterial3D`s, not the materials themselves. Forward+ only.
 - **NightLights** lights street lamps, painted windows and rooms. A room is a glTF material with an emissive picture and `extras.lit_share` (0..1): it is dark by day, and lit at night while at least that share of all windows is.
 
 From scripts:

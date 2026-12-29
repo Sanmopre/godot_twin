@@ -214,6 +214,9 @@ Cesium3DTileset::Cesium3DTileset()
 	this->m_tilesetConfig->options.tileCacheUnloadTimeLimit = LOADING_LIMIT_SECONDS;
 	// Bake KHR_texture_transform into the UVs (the material code ignores it)
 	this->m_tilesetConfig->contentOptions.applyTextureTransform = true;
+	this->m_fader.on_copy = [this](const Ref<Material>& copy) {
+		this->emit_signal("material_copied", copy);
+	};
 	this->m_tilesetConfig->options.loadErrorCallback = [=](const Cesium3DTilesSelection::TilesetLoadFailureDetails& failData) {
 		ERR_PRINT(String("Failed to load a given tileset, error: ") + failData.message.c_str());
 	};
@@ -1196,6 +1199,8 @@ void Cesium3DTileset::_bind_methods()
 	ClassDB::bind_method(D_METHOD("set_light_sprites", "enabled"), &Cesium3DTileset::set_light_sprites);
 	ClassDB::bind_method(D_METHOD("get_light_sprites"), &Cesium3DTileset::get_light_sprites);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "light_sprites"), "set_light_sprites", "get_light_sprites");
+	// A soft change of detail draws a tile with copies of its materials: this is each new copy
+	ADD_SIGNAL(MethodInfo("material_copied", PropertyInfo(Variant::OBJECT, "material", PROPERTY_HINT_RESOURCE_TYPE, "Material")));
 	ClassDB::bind_method(D_METHOD("set_lod_fade_seconds", "seconds"), &Cesium3DTileset::set_lod_fade_seconds);
 	ClassDB::bind_method(D_METHOD("get_lod_fade_seconds"), &Cesium3DTileset::get_lod_fade_seconds);
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lod_fade_seconds", PROPERTY_HINT_RANGE, "0,2,0.05,or_greater"), "set_lod_fade_seconds", "get_lod_fade_seconds");

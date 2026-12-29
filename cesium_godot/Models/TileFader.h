@@ -5,6 +5,7 @@
 #include <godot_cpp/classes/material.hpp>
 #include <godot_cpp/variant/vector3.hpp>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <vector>
 
@@ -28,6 +29,8 @@ public:
 	size_t count() const { return m_fades.size(); }
 	/// Forgets everything (the tiles are gone).
 	void clear();
+	/// Called with every copy of a material that is made for a fade, so that who changed the first can change it too.
+	std::function<void(const godot::Ref<godot::Material>&)> on_copy;
 
 private:
 	static constexpr int32_t STEPS = 16;
