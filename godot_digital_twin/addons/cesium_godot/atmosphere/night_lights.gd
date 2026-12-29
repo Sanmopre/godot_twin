@@ -21,6 +21,9 @@ extends Node
 ## - The tileset's own lights (airports, warning lights of tall structures): NightLights tells the tileset the time of
 ##   day, the time of the flashes and the haze (Cesium3DTileset.update_lights).
 ##
+## - Floodlights: the tileset's own lights whose group ends in one of flood_groups (the lamps on the masts of an airport's
+##   aprons, "airport/SVQ/apron") light the ground: a SpotLight3D for the lamps of each mast, the way their lenses face.
+##
 ## The host switches lights by group (set_light_group: a path such as "airport/SVQ/09-27/papi" or the start of one; the
 ## street lamps and windows without a group of their own are "city/street_lamps" and "city/windows") and the city's lights by
 ## area (set_light_area: a circle on the ground).
@@ -83,6 +86,24 @@ const WINDOW_SHADER := preload("night_windows.gdshader")
 @export var lantern_pool_max_display := 0.5
 ## Lanterns farther than this from the camera light nothing (m); they fade out over the last third.
 @export var lantern_distance := 120.0
+
+@export_group("Floodlights")
+## Last part of the light groups that light the ground around them.
+@export var flood_groups := PackedStringArray(["apron"])
+@export var flood_color := Color(1.0, 0.94, 0.84)
+## Luminous intensity of the lamps of a mast together (cd).
+@export var flood_intensity := 90000.0
+## Reach of a mast's light (m) and its cone (degrees from the middle of the beam).
+@export var flood_range := 140.0
+@export_range(10.0, 89.0) var flood_angle := 76.0
+## Brightest a white surface 25 m from the lamps is drawn (display units, 1 = white): over 1, because concrete is grey and
+## most of it is farther away.
+@export var flood_pool_max_display := 2.4
+## Lamps of one mast are at most this far apart (m).
+@export var flood_spread := 6.0
+## Masts farther than this from the camera light nothing (m), and those nearer than the second number cast shadows.
+@export var flood_distance := 1500.0
+@export var flood_shadow_distance := 180.0
 
 @export_group("Windows")
 ## Surface materials (meta surface_material) of facades that may have windows (textured ones only).
@@ -184,6 +205,7 @@ func _on_node_added(node: Node) -> void:
 	else:
 		_add_rooms.call_deferred(node)
 		_add_lanterns.call_deferred(node)
+		_add_floods.call_deferred(node)
 		_add_facades.call_deferred(node)
 
 
@@ -546,6 +568,80 @@ func _update_lanterns(exposure: float) -> void:
 			level *= area_level(light.global_position)
 		light.visible = level > 0.0
 		light.light_energy = (panel_energy if light is SpotLight3D else energy) * level
+
+
+# --- Floodlights --------------------------------------------------------------------------
+
+var _floods: Array[SpotLight3D] = []
+
+
+func _add_floods(node: MeshInstance3D) -> void:
+	if not is_instance_valid(node) or not node.is_inside_tree() or node.has_node(^"Flood"):
+		return
+	var mesh := _own_mesh(node)
+	if mesh == null:
+		return
+	for s in mesh.get_surface_count():
+		var m := mesh.surface_get_material(s)
+		if m == null or not m.has_meta(&"emissive_strength") or not m is ShaderMaterial or m.get_shader_parameter(&"intensity") == null:
+			continue # not the points of light (CesiumGDModelLoader: one per lamp, with the way its lens faces as the normal)
+		var group := str(m.get_meta(&"light_group", ""))
+		if not group.get_file() in flood_groups:
+			continue
+		for mast in _masts(mesh.surface_get_arrays(s)):
+			_add_flood(node, mast[0], mast[1], group)
+
+
+## The lamps of a surface of light points, by mast: [the middle of its lamps, the way they face].
+func _masts(arrays: Array) -> Array:
+	var points: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+	var normals: PackedVector3Array = arrays[Mesh.ARRAY_NORMAL]
+	var masts := [] # [sum of the points, sum of the normals, count]
+	for i in range(0, points.size(), 4):
+		var found := false
+		for mast in masts:
+			if (mast[0] / mast[2]).distance_to(points[i]) <= flood_spread:
+				mast[0] += points[i]
+				mast[1] += normals[i]
+				mast[2] += 1.0
+				found = true
+				break
+		if not found:
+			masts.append([points[i], normals[i], 1.0])
+	return masts.filter(func(m: Array) -> bool: return m[1].length() > 0.01).map(func(m: Array) -> Array: return [m[0] / m[2], m[1].normalized()])
+
+
+func _add_flood(node: Node3D, at: Vector3, facing: Vector3, group: String) -> void:
+	var light := SpotLight3D.new()
+	light.name = "Flood"
+	light.set_meta(&"light_group", group)
+	light.transform = Transform3D(_looking_down(-facing), at + facing * 1.2) # in front of the lamps, which cast no shadow on the ground
+	light.light_color = flood_color
+	light.light_specular = 0.3
+	light.spot_range = flood_range
+	light.spot_angle = flood_angle
+	light.spot_attenuation = 2.0 # inverse square
+	light.spot_angle_attenuation = 0.7
+	light.shadow_enabled = flood_shadow_distance > 0.0
+	light.distance_fade_enabled = true
+	light.distance_fade_begin = flood_distance * 0.8
+	light.distance_fade_length = flood_distance * 0.2
+	light.distance_fade_shadow = flood_shadow_distance
+	light.visible = false
+	node.add_child(light)
+	_floods.append(light)
+
+
+func _update_floods(exposure: float) -> void:
+	var energy := minf(flood_intensity * exposure, flood_pool_max_display * 625.0) * night
+	for i in range(_floods.size() - 1, -1, -1):
+		var light := _floods[i]
+		if not is_instance_valid(light):
+			_floods.remove_at(i)
+			continue
+		var level := light_level(light.get_meta(&"light_group")) if energy > 0.0 else 0.0
+		light.visible = level > 0.0
+		light.light_energy = energy * level
 
 
 # --- Windows ------------------------------------------------------------------------------
@@ -937,6 +1033,7 @@ func _process(_delta: float) -> void:
 				_lights[j].light_energy = _lamp_light_energy(exposure) * _light_lamp_level(j)
 
 	_update_lanterns(exposure)
+	_update_floods(exposure)
 
 	# Windows
 	lit_fraction = window_share()
