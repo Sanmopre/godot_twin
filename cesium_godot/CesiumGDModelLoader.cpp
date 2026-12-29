@@ -42,6 +42,10 @@ using namespace godot;
 #include <CesiumGltf/AccessorUtility.h>
 #include <CesiumGltf/AccessorView.h>
 #include <CesiumGltf/ExtensionExtMeshGpuInstancing.h>
+#include <CesiumGltf/ExtensionExtInstanceFeatures.h>
+#include <CesiumGltf/ExtensionExtMeshFeatures.h>
+#include <CesiumGltf/ExtensionModelExtStructuralMetadata.h>
+#include <CesiumGltf/PropertyTableView.h>
 #include <CesiumGltfContent/GltfUtilities.h>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -375,6 +379,49 @@ int32_t image_index_for_texture(const Model& model, int32_t textureIndex, bool* 
 	return texture->source;
 }
 
+/// The numbers of an array in a material's extras; empty unless there are `count` of them.
+std::vector<float> extras_numbers(const CesiumGltf::Material& material, const char* key, size_t count) {
+	std::vector<float> out;
+	auto it = material.extras.find(key);
+	if (it == material.extras.end() || !it->second.isArray() || it->second.getArray().size() != count) {
+		return out;
+	}
+	for (const CesiumUtility::JsonValue& value : it->second.getArray()) {
+		if (!value.isNumber()) {
+			return {};
+		}
+		out.push_back(static_cast<float>(value.getSafeNumberOrDefault<double>(0.0)));
+	}
+	return out;
+}
+
+/// extras.light_group, light_beam, light_below, light_flash and light_hours (see TileMaterialData).
+void extract_light_behaviour(const CesiumGltf::Material& material, TileMaterialData& result) {
+	auto groupIt = material.extras.find("light_group");
+	if (groupIt != material.extras.end() && groupIt->second.isString()) {
+		result.lightGroup = groupIt->second.getString();
+	}
+	if (const std::vector<float> beam = extras_numbers(material, "light_beam", 2); !beam.empty()) {
+		result.lightBeam = Vector2(CLAMP(beam[0], 0.1f, 180.0f), CLAMP(beam[1], 0.1f, 180.0f));
+	}
+	if (const std::vector<float> below = extras_numbers(material, "light_below", 3); !below.empty()) {
+		result.lightTwoColours = true;
+		result.lightBelow = Color(below[0], below[1], below[2]).linear_to_srgb();
+	}
+	if (const std::vector<float> flash = extras_numbers(material, "light_flash", 3); !flash.empty() && flash[0] > 0.0f) {
+		result.lightFlash = Vector3(flash[0], CLAMP(flash[1], 0.0f, flash[0]), flash[2]);
+	}
+	auto intensityIt = material.extras.find("light_intensity");
+	if (intensityIt != material.extras.end() && intensityIt->second.isNumber()) {
+		result.lightIntensity = MAX(static_cast<float>(intensityIt->second.getSafeNumberOrDefault<double>(1.0)), 0.0f);
+	}
+	auto hoursIt = material.extras.find("light_hours");
+	if (hoursIt != material.extras.end() && hoursIt->second.isString()) {
+		const std::string hours = hoursIt->second.getString();
+		result.lightHours = hours == "night" ? 1 : hours == "day" ? 2 : 0;
+	}
+}
+
 TileMaterialData extract_material(const Model& model, const CesiumGltf::Material& material, std::vector<bool>& usedImages) {
 	TileMaterialData result;
 	auto useImage = [&](int32_t imageIndex) {
@@ -450,6 +497,7 @@ TileMaterialData extract_material(const Model& model, const CesiumGltf::Material
 	}
 	auto lightIt = material.extras.find("light");
 	result.light = lightIt != material.extras.end() && lightIt->second.isBool() && lightIt->second.getBool();
+	extract_light_behaviour(material, result);
 	auto litIt = material.extras.find("lit_share");
 	if (litIt != material.extras.end() && litIt->second.isNumber()) {
 		result.litShare = static_cast<float>(litIt->second.getSafeNumberOrDefault<double>(-1.0));
@@ -593,27 +641,215 @@ void read_vertex_colors(const Model& model, const Accessor& accessor, int64_t ve
 struct PrimitiveInstance {
 	const MeshPrimitive* primitive;
 	glm::dmat4 transform; // glTF local -> ECEF
+	int32_t feature = -1; // of the instance (-1: the vertices' own)
 };
 
+/// The features of a glTF: the rows of its property tables, and which of them are left out.
+struct FeatureTables {
+	std::vector<int32_t> firstRow; // per property table: its first row in `rows`
+	std::vector<int64_t> count; // per property table
+	std::shared_ptr<TileFeatures> rows;
+	std::vector<bool> hidden; // per row; empty = nothing is hidden
+
+	bool any() const { return rows != nullptr; }
+	bool is_hidden(int32_t row) const { return row >= 0 && static_cast<size_t>(row) < hidden.size() && hidden[row]; }
+	/// The row of a feature id of a table, or -1.
+	int32_t row(int32_t table, double id) const {
+		if (table < 0 || static_cast<size_t>(table) >= firstRow.size() || !(id >= 0.0) || id >= static_cast<double>(count[table])) {
+			return -1;
+		}
+		return firstRow[table] + static_cast<int32_t>(id + 0.5);
+	}
+};
+
+std::string feature_value(const Dictionary& row, const String& property) {
+	return row.has(property) ? std::string(String(row[property]).utf8().get_data()) : std::string();
+}
+
+FeatureTables read_features(const Model& model, const HiddenFeatures* hidden) {
+	FeatureTables result;
+	const auto* metadata = model.getExtension<CesiumGltf::ExtensionModelExtStructuralMetadata>();
+	if (metadata == nullptr || metadata->propertyTables.empty()) {
+		return result;
+	}
+	result.rows = std::make_shared<TileFeatures>();
+	for (const CesiumGltf::PropertyTable& table : metadata->propertyTables) {
+		const int32_t first = static_cast<int32_t>(result.rows->size());
+		result.firstRow.push_back(first);
+		CesiumGltf::PropertyTableView view(model, table);
+		const int64_t count = view.status() == CesiumGltf::PropertyTableViewStatus::Valid ? view.size() : 0;
+		result.count.push_back(count);
+		if (count <= 0) {
+			continue;
+		}
+		result.rows->resize(first + static_cast<size_t>(count));
+		view.forEachProperty([&](const std::string& id, auto property) {
+			using Value = typename std::decay_t<decltype(property.get(0))>::value_type;
+			const String name = String::utf8(id.c_str());
+			if constexpr (CesiumGltf::IsMetadataString<Value>::value || CesiumGltf::IsMetadataScalar<Value>::value || CesiumGltf::IsMetadataBoolean<Value>::value) {
+				if (property.status() != CesiumGltf::PropertyTablePropertyViewStatus::Valid) {
+					return;
+				}
+				for (int64_t i = 0; i < count && i < property.size(); ++i) {
+					const auto value = property.get(i);
+					if (!value) {
+						continue; // the property's "no data"
+					}
+					Dictionary& row = (*result.rows)[first + static_cast<size_t>(i)];
+					if constexpr (CesiumGltf::IsMetadataString<Value>::value) {
+						row[name] = String::utf8(value->data(), static_cast<int64_t>(value->size()));
+					} else if constexpr (CesiumGltf::IsMetadataBoolean<Value>::value) {
+						row[name] = static_cast<bool>(*value);
+					} else if constexpr (std::is_floating_point_v<Value>) {
+						row[name] = static_cast<double>(*value);
+					} else {
+						row[name] = static_cast<int64_t>(*value);
+					}
+				}
+			}
+		});
+	}
+	if (hidden != nullptr && !hidden->values.empty()) {
+		const String property = String::utf8(hidden->property.c_str());
+		result.hidden.resize(result.rows->size());
+		for (size_t i = 0; i < result.rows->size(); ++i) {
+			result.hidden[i] = hidden->values.count(feature_value((*result.rows)[i], property)) != 0;
+		}
+	}
+	return result;
+}
+
+/// The numbers of a SCALAR accessor (feature ids), or empty.
+std::vector<double> read_scalars(const Model& model, const Accessor* accessor) {
+	std::vector<double> out;
+	if (accessor == nullptr || accessor->type != Accessor::Type::SCALAR) {
+		return out;
+	}
+	CesiumGltf::createAccessorView(model, *accessor, [&](const auto& view) {
+		using Element = std::decay_t<decltype(view[0])>;
+		if constexpr (std::is_same_v<Element, AccessorTypes::SCALAR<float>> || std::is_same_v<Element, AccessorTypes::SCALAR<uint8_t>> ||
+				std::is_same_v<Element, AccessorTypes::SCALAR<uint16_t>> || std::is_same_v<Element, AccessorTypes::SCALAR<uint32_t>>) {
+			if (view.status() != AccessorViewStatus::Valid) {
+				return;
+			}
+			out.resize(static_cast<size_t>(view.size()));
+			for (int64_t i = 0; i < view.size(); ++i) {
+				out[i] = static_cast<double>(view[i].value[0]);
+			}
+		}
+	});
+	return out;
+}
+
+/// The feature row of each vertex of a primitive, or empty when it has none.
+std::vector<int32_t> primitive_features(const Model& model, const MeshPrimitive& primitive, const FeatureTables& tables, int64_t vertexCount) {
+	std::vector<int32_t> out;
+	const auto* ext = tables.any() ? primitive.getExtension<CesiumGltf::ExtensionExtMeshFeatures>() : nullptr;
+	if (ext == nullptr) {
+		return out;
+	}
+	for (const CesiumGltf::FeatureId& set : ext->featureIds) {
+		if (set.propertyTable < 0) {
+			continue;
+		}
+		std::vector<double> ids;
+		if (set.attribute.has_value()) {
+			auto it = primitive.attributes.find("_FEATURE_ID_" + std::to_string(*set.attribute));
+			ids = it == primitive.attributes.end() ? ids : read_scalars(model, Model::getSafe(&model.accessors, it->second));
+			if (static_cast<int64_t>(ids.size()) != vertexCount) {
+				continue;
+			}
+		} else if (set.texture.has_value()) {
+			continue; // ids in textures are not read
+		}
+		out.resize(static_cast<size_t>(vertexCount));
+		for (int64_t i = 0; i < vertexCount; ++i) {
+			const double id = ids.empty() ? static_cast<double>(i) : ids[i]; // neither: the vertex's number
+			out[i] = set.nullFeatureId.has_value() && id == static_cast<double>(*set.nullFeatureId) ? -1 : tables.row(set.propertyTable, id);
+		}
+		break;
+	}
+	return out;
+}
+
+/// The feature row of each instance of a node with EXT_mesh_gpu_instancing, or empty when they have none.
+std::vector<int32_t> instance_features(const Model& model, const CesiumGltf::Node& node, const FeatureTables& tables, size_t count) {
+	std::vector<int32_t> out;
+	const auto* ext = tables.any() ? node.getExtension<CesiumGltf::ExtensionExtInstanceFeatures>() : nullptr;
+	const auto* instancing = node.getExtension<ExtensionExtMeshGpuInstancing>();
+	if (ext == nullptr || instancing == nullptr) {
+		return out;
+	}
+	for (const CesiumGltf::ExtensionExtInstanceFeaturesFeatureId& set : ext->featureIds) {
+		if (!set.propertyTable.has_value()) {
+			continue;
+		}
+		const int32_t table = static_cast<int32_t>(*set.propertyTable);
+		std::vector<double> ids;
+		if (set.attribute.has_value()) {
+			auto it = instancing->attributes.find("_FEATURE_ID_" + std::to_string(*set.attribute));
+			ids = it == instancing->attributes.end() ? ids : read_scalars(model, Model::getSafe(&model.accessors, it->second));
+			if (ids.size() < count) {
+				continue;
+			}
+		}
+		out.resize(count);
+		for (size_t i = 0; i < count; ++i) {
+			const double id = ids.empty() ? static_cast<double>(i) : ids[i];
+			out[i] = set.nullFeatureId.has_value() && id == static_cast<double>(*set.nullFeatureId) ? -1 : tables.row(table, id);
+		}
+		break;
+	}
+	return out;
+}
+
 /// Bakes one glTF primitive, transformed by `local`, into the matching surface of
-/// `surfaces` (same material and vertex layout), creating it if needed.
-void bake_primitive(const Model& model, const MeshPrimitive& primitive, const glm::dmat4& local, std::vector<TileSurfaceData>& surfaces, std::vector<uint32_t>& indices) {
+/// `surfaces` (same material and vertex layout), creating it if needed. Hidden features (FeatureTables) are left out.
+/// `feature` is the feature of the whole primitive (an instance), -1 = its vertices' own.
+void bake_primitive(const Model& model, const MeshPrimitive& primitive, const glm::dmat4& local, std::vector<TileSurfaceData>& surfaces, std::vector<uint32_t>& indices, const FeatureTables& tables, int32_t feature = -1) {
 	PositionAccessorType positions = getPositionAccessorView(model, primitive);
 	if (positions.status() != AccessorViewStatus::Valid || positions.size() == 0) {
 		return;
 	}
-	const int64_t vertexCount = positions.size();
-	if (!read_indices(model, primitive, vertexCount, indices) || indices.empty()) {
+	const int64_t sourceCount = positions.size();
+	if (!read_indices(model, primitive, sourceCount, indices) || indices.empty()) {
 		return;
 	}
+	std::vector<int32_t> features = feature >= 0 ? std::vector<int32_t>(sourceCount, feature) : primitive_features(model, primitive, tables, sourceCount);
+	// Without the hidden features: their triangles go, and the vertices only they used
+	std::vector<uint32_t> kept; // the vertices that stay; empty = all of them
+	if (std::any_of(features.begin(), features.end(), [&](int32_t f) { return tables.is_hidden(f); })) {
+		const size_t corners = godot_primitive_type(primitive.mode) == Mesh::PRIMITIVE_TRIANGLES ? 3 : (godot_primitive_type(primitive.mode) == Mesh::PRIMITIVE_LINES ? 2 : 1);
+		std::vector<uint32_t> number(static_cast<size_t>(sourceCount), UINT32_MAX);
+		size_t out = 0;
+		for (size_t i = 0; i + corners <= indices.size(); i += corners) {
+			if (tables.is_hidden(features[indices[i]])) {
+				continue;
+			}
+			for (size_t c = 0; c < corners; ++c) {
+				uint32_t& n = number[indices[i + c]];
+				if (n == UINT32_MAX) {
+					n = static_cast<uint32_t>(kept.size());
+					kept.push_back(indices[i + c]);
+				}
+				indices[out++] = n;
+			}
+		}
+		indices.resize(out);
+		if (kept.empty()) {
+			return;
+		}
+	}
+	const int64_t vertexCount = kept.empty() ? sourceCount : static_cast<int64_t>(kept.size());
+	auto from = [&](int64_t i) { return kept.empty() ? i : static_cast<int64_t>(kept[i]); };
 
 	NormalAccessorType normals = getNormalAccessorView(model, primitive);
-	const bool hasNormals = normals.status() == AccessorViewStatus::Valid && normals.size() == vertexCount;
+	const bool hasNormals = normals.status() == AccessorViewStatus::Valid && normals.size() == sourceCount;
 	TexCoordAccessorType uv0 = getTexCoordAccessorView(model, primitive, 0);
-	const bool hasUv0 = std::visit(CountFromAccessor{}, uv0) == vertexCount &&
+	const bool hasUv0 = std::visit(CountFromAccessor{}, uv0) == sourceCount &&
 			std::visit(StatusFromAccessor{}, uv0) == AccessorViewStatus::Valid;
 	TexCoordAccessorType uv1 = getTexCoordAccessorView(model, primitive, 1);
-	const bool hasUv1 = std::visit(CountFromAccessor{}, uv1) == vertexCount &&
+	const bool hasUv1 = std::visit(CountFromAccessor{}, uv1) == sourceCount &&
 			std::visit(StatusFromAccessor{}, uv1) == AccessorViewStatus::Valid;
 	// COLOR_0 is linear in glTF. Godot treats vertex colors as linear too
 	// (unless FLAG_SRGB_VERTEX_COLOR is set), so pass them through unchanged.
@@ -622,7 +858,7 @@ void bake_primitive(const Model& model, const MeshPrimitive& primitive, const gl
 	if (colorIt != primitive.attributes.end()) {
 		const Accessor* accessor = Model::getSafe(&model.accessors, colorIt->second);
 		if (accessor != nullptr) {
-			read_vertex_colors(model, *accessor, vertexCount, colors);
+			read_vertex_colors(model, *accessor, sourceCount, colors);
 		}
 	}
 	const bool hasColors = !colors.empty();
@@ -631,7 +867,7 @@ void bake_primitive(const Model& model, const MeshPrimitive& primitive, const gl
 	if (hasNormals && tangentIt != primitive.attributes.end()) {
 		if (const Accessor* accessor = Model::getSafe(&model.accessors, tangentIt->second)) {
 			tangents.emplace(model, *accessor);
-			if (tangents->status() != AccessorViewStatus::Valid || tangents->size() != vertexCount) {
+			if (tangents->status() != AccessorViewStatus::Valid || tangents->size() != sourceCount) {
 				tangents.reset();
 			}
 		}
@@ -670,7 +906,7 @@ void bake_primitive(const Model& model, const MeshPrimitive& primitive, const gl
 	surface->vertices.resize(baseVertex + vertexCount);
 	Vector3* outVertices = surface->vertices.ptrw() + baseVertex;
 	for (int64_t i = 0; i < vertexCount; ++i) {
-		const auto& v = positions[i].value;
+		const auto& v = positions[from(i)].value;
 		const glm::dvec3 pos(local * glm::dvec4(v[0], v[1], v[2], 1.0));
 		outVertices[i] = Vector3(pos.x, pos.y, pos.z);
 	}
@@ -678,7 +914,7 @@ void bake_primitive(const Model& model, const MeshPrimitive& primitive, const gl
 		surface->normals.resize(baseVertex + vertexCount);
 		Vector3* outNormals = surface->normals.ptrw() + baseVertex;
 		for (int64_t i = 0; i < vertexCount; ++i) {
-			const auto& n = normals[i].value;
+			const auto& n = normals[from(i)].value;
 			glm::dvec3 normal = normalMatrix * glm::dvec3(n[0], n[1], n[2]);
 			const double len = glm::length(normal);
 			normal = len > 0.0 ? normal / len : glm::dvec3(0.0, 0.0, 1.0);
@@ -689,7 +925,7 @@ void bake_primitive(const Model& model, const MeshPrimitive& primitive, const gl
 		surface->tangents.resize((baseVertex + vertexCount) * 4);
 		float* outTangents = surface->tangents.ptrw() + baseVertex * 4;
 		for (int64_t i = 0; i < vertexCount; ++i) {
-			const auto& t = (*tangents)[i].value;
+			const auto& t = (*tangents)[from(i)].value;
 			glm::dvec3 tangent = linear * glm::dvec3(t[0], t[1], t[2]);
 			const double len = glm::length(tangent);
 			tangent = len > 0.0 ? tangent / len : glm::dvec3(1.0, 0.0, 0.0);
@@ -703,7 +939,7 @@ void bake_primitive(const Model& model, const MeshPrimitive& primitive, const gl
 		out.resize(baseVertex + vertexCount);
 		Vector2* outUvs = out.ptrw() + baseVertex;
 		for (int64_t i = 0; i < vertexCount; ++i) {
-			std::optional<glm::dvec2> uv = std::visit(TexCoordFromAccessor{ i }, view);
+			std::optional<glm::dvec2> uv = std::visit(TexCoordFromAccessor{ from(i) }, view);
 			outUvs[i] = uv ? Vector2(uv->x, uv->y) : Vector2();
 		}
 	};
@@ -717,7 +953,14 @@ void bake_primitive(const Model& model, const MeshPrimitive& primitive, const gl
 		surface->colors.resize(baseVertex + vertexCount);
 		Color* outColors = surface->colors.ptrw() + baseVertex;
 		for (int64_t i = 0; i < vertexCount; ++i) {
-			outColors[i] = colors[i];
+			outColors[i] = colors[from(i)];
+		}
+	}
+
+	if (!features.empty()) {
+		surface->features.resize(static_cast<size_t>(baseVertex), -1); // of the primitives before it, which had none
+		for (int64_t i = 0; i < vertexCount; ++i) {
+			surface->features.push_back(features[from(i)]);
 		}
 	}
 
@@ -905,16 +1148,41 @@ struct InstancedNode {
 /// instanced nodes) or flattened (with its instances, possibly none).
 struct NodeState {
 	int64_t instancedIndex = -1;
+	bool hidden = false; // every instance is a hidden feature
 	std::vector<glm::dmat4> instances;
+	std::vector<int32_t> features; // per instance, or empty
 };
 
 } // namespace
 
 namespace {
 
+/// Away from the Earth at a point of a tile (its vertices are relative to the anchor, in ECEF axes).
+glm::dvec3 up_at(const glm::dvec3& anchorEcef, const Vector3& point) {
+	return CesiumGeospatial::Ellipsoid::WGS84.geodeticSurfaceNormal(anchorEcef + glm::dvec3(point.x, point.y, point.z));
+}
+
+/// TileSurfaceData::ups for the lamps that are drawn by the lamp shader.
+void add_lamp_ups(const std::vector<TileMaterialData>& materials, const glm::dvec3& anchorEcef, std::vector<TileSurfaceData>& surfaces) {
+	for (TileSurfaceData& surface : surfaces) {
+		if (!surface.hasNormals || surface.materialIndex < 0 || surface.materialIndex >= static_cast<int32_t>(materials.size()) ||
+				!materials[surface.materialIndex].behaves()) {
+			continue;
+		}
+		surface.ups.resize(surface.vertices.size() * 3);
+		float* out = surface.ups.ptrw();
+		for (int64_t i = 0; i < surface.vertices.size(); ++i) {
+			const glm::dvec3 up = up_at(anchorEcef, surface.vertices[i]);
+			for (int k = 0; k < 3; ++k) {
+				*out++ = static_cast<float>(up[k]);
+			}
+		}
+	}
+}
+
 /// A light sprite surface for each light material surface: the lamps are its connected triangles, with vertices at
 /// the same position (within 1 cm) joined, since a lamp's faces have their own vertices for their normals.
-void add_light_sprites(const std::vector<TileMaterialData>& materials, std::vector<TileSurfaceData>& surfaces) {
+void add_light_sprites(const std::vector<TileMaterialData>& materials, const glm::dvec3& anchorEcef, std::vector<TileSurfaceData>& surfaces) {
 	const size_t count = surfaces.size();
 	for (size_t s = 0; s < count; ++s) {
 		const TileSurfaceData& surface = surfaces[s];
@@ -958,6 +1226,7 @@ void add_light_sprites(const std::vector<TileMaterialData>& materials, std::vect
 			}
 		}
 		std::unordered_map<int32_t, AABB> lamps; // root -> bounds
+		std::unordered_map<int32_t, Vector3> axes; // root -> sum of the normals: the way a lens faces
 		std::vector<int32_t> order;
 		for (int64_t i = 0; i < n; ++i) {
 			const int32_t r = find(static_cast<int32_t>(i));
@@ -967,6 +1236,9 @@ void add_light_sprites(const std::vector<TileMaterialData>& materials, std::vect
 				order.push_back(r);
 			} else {
 				it->second.expand_to(v[i]);
+			}
+			if (surface.hasNormals) {
+				axes[r] += surface.normals[i];
 			}
 		}
 		TileSurfaceData sprites;
@@ -981,17 +1253,23 @@ void add_light_sprites(const std::vector<TileMaterialData>& materials, std::vect
 		sprites.uv0.resize(lampCount * 4);
 		sprites.uv1.resize(lampCount * 4);
 		sprites.indices.resize(lampCount * 6);
+		sprites.ups.resize(lampCount * 4 * 3);
 		static const Vector2 corners[4] = { Vector2(0, 0), Vector2(1, 0), Vector2(1, 1), Vector2(0, 1) };
 		for (int64_t l = 0; l < lampCount; ++l) {
 			const AABB& box = lamps[order[l]];
 			const Vector3 centre = box.get_center();
-			const Vector3 normal = centre.length() > 0.0f ? centre.normalized() : Vector3(0, 0, 1);
+			const glm::dvec3 up = up_at(anchorEcef, centre);
+			const Vector3 axis = axes[order[l]];
+			const Vector3 normal = axis.length() > 1e-3f ? axis.normalized() : Vector3(up.x, up.y, up.z);
 			const real_t radius = MAX(box.size.x, MAX(box.size.y, box.size.z)) * 0.5f;
 			for (int c = 0; c < 4; ++c) {
 				sprites.vertices.set(l * 4 + c, centre);
 				sprites.normals.set(l * 4 + c, normal);
 				sprites.uv0.set(l * 4 + c, corners[c]);
 				sprites.uv1.set(l * 4 + c, Vector2(radius, 0));
+				for (int k = 0; k < 3; ++k) {
+					sprites.ups.set((l * 4 + c) * 3 + k, static_cast<float>(up[k]));
+				}
 			}
 			const int32_t b = static_cast<int32_t>(l * 4);
 			const int32_t quad[6] = { b, b + 1, b + 2, b, b + 2, b + 3 };
@@ -1012,6 +1290,10 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 	glm::dmat4 rootTransform = CesiumGltfContent::GltfUtilities::applyRtcCenter(model, tileTransform);
 	rootTransform = CesiumGltfContent::GltfUtilities::applyGltfUpAxisTransform(model, rootTransform);
 
+	const FeatureTables tables = read_features(model, options.hidden.get());
+	data->features = tables.rows;
+	data->hidden = options.hidden;
+
 	std::vector<PrimitiveInstance> primitives; // flattened
 	std::vector<InstancedNode> instancedNodes;
 	std::unordered_map<const CesiumGltf::Node*, NodeState> nodes;
@@ -1021,6 +1303,19 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 		if (it == nodes.end()) {
 			NodeState state;
 			state.instances = read_gpu_instances(gltf, node);
+			state.features = instance_features(gltf, node, tables, state.instances.size());
+			if (!state.features.empty()) {
+				size_t out = 0;
+				for (size_t i = 0; i < state.instances.size(); ++i) {
+					if (!tables.is_hidden(state.features[i])) {
+						state.instances[out] = state.instances[i];
+						state.features[out++] = state.features[i];
+					}
+				}
+				state.hidden = out == 0;
+				state.instances.resize(out);
+				state.features.resize(out);
+			}
 			bool mirrored = false;
 			for (const glm::dmat4& instance : state.instances) {
 				mirrored = mirrored || glm::determinant(glm::dmat3(toEcef * instance)) < 0.0;
@@ -1035,15 +1330,15 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 			it = nodes.emplace(&node, std::move(state)).first;
 		}
 		const NodeState& state = it->second;
-		if (state.instancedIndex >= 0) {
+		if (state.instancedIndex >= 0 || state.hidden) {
 			return; // the prototype is baked from the whole mesh below
 		}
 		if (state.instances.empty()) {
 			primitives.push_back({ &primitive, toEcef });
 			return;
 		}
-		for (const glm::dmat4& instance : state.instances) {
-			primitives.push_back({ &primitive, toEcef * instance });
+		for (size_t i = 0; i < state.instances.size(); ++i) {
+			primitives.push_back({ &primitive, toEcef * state.instances[i], state.features.empty() ? -1 : state.features[i] });
 		}
 	});
 	if (primitives.empty() && instancedNodes.empty()) {
@@ -1102,17 +1397,23 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 
 	std::vector<uint32_t> indices;
 	for (const PrimitiveInstance& p : primitives) {
-		bake_primitive(model, *p.primitive, toAnchor * p.transform, data->surfaces, indices);
+		bake_primitive(model, *p.primitive, toAnchor * p.transform, data->surfaces, indices, tables, p.feature);
 	}
 
 	for (TileSurfaceData& surface : data->surfaces) {
-		surface.rayOnly = surface.materialIndex >= 0 && data->materials[surface.materialIndex].rayOnly;
-		surface.shadowOnly = surface.materialIndex >= 0 && data->materials[surface.materialIndex].shadowOnly;
+		if (surface.materialIndex >= 0) {
+			const TileMaterialData& material = data->materials[surface.materialIndex];
+			surface.rayOnly = material.rayOnly;
+			surface.shadowOnly = material.shadowOnly;
+			surface.rayUv = material.classImage >= 0 && surface.hasUv0;
+			surface.surfaceMaterial = material.surfaceMaterial;
+		}
 	}
 	add_missing_tangents(data->materials, data->surfaces);
 
+	add_lamp_ups(data->materials, data->anchorEcef, data->surfaces);
 	if (options.lightSprites) {
-		add_light_sprites(data->materials, data->surfaces);
+		add_light_sprites(data->materials, data->anchorEcef, data->surfaces);
 	}
 	// The surfaces that are only for shadows, then those only for rays go last: a ray hit names the drawn surface by its number
 	std::stable_sort(data->surfaces.begin(), data->surfaces.end(), [](const TileSurfaceData& a, const TileSurfaceData& b) {
@@ -1166,7 +1467,7 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 		}
 		PrototypeData prototype;
 		for (const MeshPrimitive& primitive : n.mesh->primitives) {
-			bake_primitive(model, primitive, glm::dmat4(1.0), prototype.surfaces, indices);
+			bake_primitive(model, primitive, glm::dmat4(1.0), prototype.surfaces, indices, FeatureTables());
 		}
 		add_missing_tangents(data->materials, prototype.surfaces);
 		if (prototype.surfaces.empty()) {
@@ -1249,12 +1550,81 @@ namespace {
 /// smaller and dimmer, and overlapping far lamps add up to no more than their light. Occlusion is tested against the
 /// depth buffer at the lamp's centre and just above it, not per pixel: the lamp's own fixture or the pavement in
 /// front of it at a grazing view would otherwise cut the point.
-const char* const LIGHT_SPRITE_SHADER = R"(shader_type spatial;
+const char* const LIGHT_SPRITE_HEADER = R"(shader_type spatial;
 render_mode unshaded, blend_add, depth_draw_never, depth_test_disabled, cull_disabled, shadows_disabled;
-
+)";
+const char* const LIGHT_LAMP_HEADER = R"(shader_type spatial;
+render_mode cull_disabled, shadows_disabled;
+)";
+/// How a lamp looks from where the viewer is, and now: shared by the lamps' shader and the sprites'.
+const char* const LIGHT_BEHAVIOUR = R"(
 uniform vec3 color : source_color = vec3(1.0);
+// The colour seen from below the beam's axis (two_colours), as in a PAPI unit
+uniform vec3 color_below : source_color = vec3(1.0);
+uniform bool two_colours = false;
+// Half the height of the zone where the colours mix (degrees): about 3 minutes of arc in all
+uniform float colour_transition = 0.025;
+// Horizontal and vertical half angles (degrees) at which the light has fallen to half; 0: all directions
+uniform vec2 beam = vec2(0.0);
+// Period, time lit in it, phase (s); period 0: steady
+uniform vec3 flash = vec3(0.0);
+uniform float flash_time = 0.0;
+// Haze and fog (1/m)
+uniform float extinction = 0.0;
+
+// The angle of `v` above the horizontal (degrees)
+float elevation(vec3 v, vec3 up) {
+	return degrees(asin(clamp(dot(v, up), -1.0, 1.0)));
+}
+
+// Colour (rgb) and share of its full light (a) that a lamp at `position` (view space), whose lens faces `axis`, sends to
+// the camera
+vec4 lamp_seen(vec3 position, vec3 axis, vec3 up) {
+	float distance_m = length(position);
+	vec3 to_camera = -position / max(distance_m, 0.001);
+	float above = elevation(to_camera, up) - elevation(axis, up);
+	vec3 seen = color;
+	if (two_colours) {
+		seen = mix(color_below, color, smoothstep(-colour_transition, colour_transition, above));
+	}
+	float light = exp(-extinction * distance_m);
+	if (beam.x > 0.0) {
+		vec3 flat_axis = axis - up * dot(axis, up);
+		vec3 flat_view = to_camera - up * dot(to_camera, up);
+		float turn = length(flat_axis) > 0.001 && length(flat_view) > 0.001
+				? degrees(acos(clamp(dot(normalize(flat_axis), normalize(flat_view)), -1.0, 1.0))) : 0.0;
+		vec2 off = vec2(turn, above) / beam;
+		light *= exp(-0.6931 * dot(off, off)) * smoothstep(-0.02, 0.02, dot(to_camera, axis));
+	}
+	if (flash.x > 0.0) {
+		float t = mod(flash_time - flash.z, flash.x);
+		light *= smoothstep(0.0, 0.03, t) * (1.0 - smoothstep(flash.y, flash.y + 0.06, t));
+	}
+	return vec4(seen, light);
+}
+)";
+/// The lamp itself, near by: dark glass that glows as lamp_seen says. CUSTOM0 = up.
+const char* const LIGHT_LAMP_SHADER = R"(
+uniform float energy = 4.0;
+varying vec4 v_seen;
+
+void vertex() {
+	mat3 m = mat3(MODELVIEW_MATRIX);
+	v_seen = lamp_seen((MODELVIEW_MATRIX * vec4(VERTEX, 1.0)).xyz, normalize(m * NORMAL), normalize(m * CUSTOM0.xyz));
+}
+
+void fragment() {
+	ALBEDO = vec3(0.04);
+	ROUGHNESS = 0.15;
+	EMISSION = v_seen.rgb * energy * max(v_seen.a, 0.0);
+}
+)";
+/// CUSTOM0 = up, NORMAL = the way the lens faces.
+const char* const LIGHT_SPRITE_SHADER = R"(
 // Brightness at reference_distance
 uniform float energy = 4.0;
+// The lamp's light compared with an ordinary one
+uniform float intensity = 1.0;
 // A lamp is drawn as a light point: at reference_distance it is reference_pixels wide at `energy`. The light it
 // sends to the screen falls as distance^-falloff (2 = inverse square; lower keeps far lights visible longer); the
 // point's size follows that light as light^size_exponent, between min_pixels and max_pixels, and its brightness
@@ -1280,6 +1650,7 @@ uniform sampler2D depth_texture : hint_depth_texture, filter_nearest;
 
 varying vec3 v_center;
 varying float v_brightness;
+varying vec3 v_color;
 varying float v_probe;
 
 void vertex() {
@@ -1289,13 +1660,19 @@ void vertex() {
 	// metres per pixel at the lamp
 	float mpp = 2.0 * depth / (p11 * VIEWPORT_SIZE.y);
 	float zoom = p11 * tan(radians(reference_fov) * 0.5);
-	float light = pow(reference_distance * zoom / depth, falloff);
+	mat3 m = mat3(MODELVIEW_MATRIX);
+	vec4 seen = lamp_seen(c.xyz, normalize(m * NORMAL), normalize(m * CUSTOM0.xyz));
+	v_color = seen.rgb;
+	float light = max(seen.a * intensity, 1.0e-6) * pow(reference_distance * zoom / depth, falloff);
 	float lamp_px = 2.0 * UV2.x * lamp_scale / mpp;
 	float size = max(clamp(reference_pixels * pow(light, size_exponent), min_pixels, max_pixels), lamp_px);
 	v_brightness = min(light * (reference_pixels * reference_pixels) / (size * size), max_brightness)
 			* (1.0 - smoothstep(fade_start, fade_end, depth / zoom));
 	v_center = c.xyz;
 	v_probe = max(UV2.x * 2.0, 1.5 * mpp);
+	if (PROJECTION_MATRIX[3][3] > 0.5) {
+		size = 0.0; // an orthogonal camera (maps, captures of the scene) has no distance to size a light point by
+	}
 	c.xy += (UV * 2.0 - 1.0) * (0.5 * size * mpp);
 	POSITION = PROJECTION_MATRIX * c;
 }
@@ -1323,7 +1700,7 @@ void fragment() {
 	vis = max(vis, clear_at(v_center + vec3(0.0, 2.0 * v_probe, 0.0), tol, PROJECTION_MATRIX, INV_PROJECTION_MATRIX));
 	vec2 p = UV * 2.0 - 1.0;
 	float glow = max(exp(-5.0 * dot(p, p)) - exp(-5.0), 0.0) / (1.0 - exp(-5.0));
-	ALBEDO = color * energy * glow * v_brightness * vis;
+	ALBEDO = v_color * energy * glow * v_brightness * vis;
 }
 )";
 
@@ -1332,8 +1709,28 @@ void fragment() {
 Ref<Shader> CesiumGDModelLoader::create_light_sprite_shader() {
 	Ref<Shader> shader;
 	shader.instantiate();
-	shader->set_code(LIGHT_SPRITE_SHADER);
+	shader->set_code(String(LIGHT_SPRITE_HEADER) + LIGHT_BEHAVIOUR + LIGHT_SPRITE_SHADER);
 	return shader;
+}
+
+Ref<Shader> CesiumGDModelLoader::create_light_lamp_shader() {
+	Ref<Shader> shader;
+	shader.instantiate();
+	shader->set_code(String(LIGHT_LAMP_HEADER) + LIGHT_BEHAVIOUR + LIGHT_LAMP_SHADER);
+	return shader;
+}
+
+void CesiumGDModelLoader::update_light_material(Material* material, const TileLightState& state) {
+	const double strength = material->get_meta("emissive_strength", 1.0);
+	const String group = material->get_meta("light_group", String());
+	const double energy = strength * state.energy_of(group.utf8().get_data(), material->get_meta("light_hours", 0));
+	if (StandardMaterial3D* standard = Object::cast_to<StandardMaterial3D>(material)) {
+		standard->set_emission_energy_multiplier(energy);
+	} else if (ShaderMaterial* shaded = Object::cast_to<ShaderMaterial>(material)) {
+		shaded->set_shader_parameter("energy", energy);
+		shaded->set_shader_parameter("flash_time", state.time);
+		shaded->set_shader_parameter("extinction", state.extinction);
+	}
 }
 
 namespace {
@@ -1383,13 +1780,11 @@ public:
 					m_textures[materialData.classImage].is_valid()) {
 				material->set_meta("landcover_class_texture", m_textures[materialData.classImage]);
 			}
+			if (!materialData.lightGroup.empty()) {
+				material->set_meta("light_group", String::utf8(materialData.lightGroup.c_str()));
+			}
 			if (materialData.light) {
-				// The glTF strength is kept, so the tileset can rescale it (Cesium3DTileset::set_light_emission_scale)
-				material->set_meta("emissive_strength", materialData.emissiveStrength);
-				material->set_emission_energy_multiplier(materialData.emissiveStrength * m_options.lightEmissionScale);
-				if (m_options.lightMaterials != nullptr) {
-					m_options.lightMaterials->push_back(material->get_instance_id());
-				}
+				keep_light(material, materialData);
 			}
 			if (materialData.litShare >= 0.0f) {
 				material->set_meta("lit_share", materialData.litShare);
@@ -1401,27 +1796,51 @@ public:
 		return material;
 	}
 
-	/// The light sprites' material for a light material: its emission colour and strength.
-	Ref<Material> light_sprite_material(int32_t materialIndex) {
-		const TileMaterialData materialData = materialIndex >= 0 && materialIndex < static_cast<int32_t>(m_data.materials.size())
+	/// The material of a light's sprites, or of its lamps when these behave: its emission colour and its behaviour.
+	Ref<Material> light_shader_material(int32_t materialIndex, bool sprite) {
+		const TileMaterialData data = materialIndex >= 0 && materialIndex < static_cast<int32_t>(m_data.materials.size())
 				? m_data.materials[materialIndex]
 				: TileMaterialData();
-		const std::string key = "light_sprite|" + material_key(materialData, false, false, false);
+		const std::string key = (sprite ? "light_sprite|" : "light_lamp|") + material_key(data, false, false, false);
 		Ref<ShaderMaterial> material = m_cache.acquire(key);
 		if (material.is_null()) {
 			material.instantiate();
-			material->set_shader(m_options.lightSpriteShader);
-			const Color colour = materialData.emissive != Color(0, 0, 0, 1) ? materialData.emissive : materialData.albedo;
+			material->set_shader(sprite ? m_options.lightSpriteShader : m_options.lightLampShader);
+			const Color colour = data.emissive != Color(0, 0, 0, 1) ? data.emissive : data.albedo;
 			material->set_shader_parameter("color", Color(colour.r, colour.g, colour.b));
-			material->set_meta("emissive_strength", materialData.emissiveStrength);
-			material->set_shader_parameter("energy", materialData.emissiveStrength * m_options.lightEmissionScale);
-			if (m_options.lightMaterials != nullptr) {
-				m_options.lightMaterials->push_back(material->get_instance_id());
+			material->set_shader_parameter("beam", data.lightBeam);
+			material->set_shader_parameter("two_colours", data.lightTwoColours);
+			material->set_shader_parameter("color_below", data.lightBelow);
+			material->set_shader_parameter("flash", data.lightFlash);
+			if (sprite) {
+				material->set_shader_parameter("intensity", data.lightIntensity);
 			}
+			if (!data.surfaceMaterial.empty()) {
+				material->set_meta("surface_material", String::utf8(data.surfaceMaterial.c_str()));
+			}
+			if (!data.lightGroup.empty()) {
+				material->set_meta("light_group", String::utf8(data.lightGroup.c_str()));
+			}
+			keep_light(material, data);
 			m_cache.insert(key, material);
 		}
 		m_keys.push_back(key);
 		return material;
+	}
+
+	/// The glTF strength is kept as meta, so the tileset can change the energy of the lights that are loaded.
+	void keep_light(const Ref<Material>& material, const TileMaterialData& data) {
+		material->set_meta("emissive_strength", data.emissiveStrength);
+		if (data.lightHours != 0) {
+			material->set_meta("light_hours", data.lightHours);
+		}
+		if (data.lightFlash.x > 0.0f) {
+			material->set_meta("light_flash", data.lightFlash);
+		}
+		CesiumGDModelLoader::update_light_material(material.ptr(), m_options.lightState != nullptr ? *m_options.lightState : TileLightState());
+		if (m_options.lightMaterials != nullptr) {
+			m_options.lightMaterials->push_back(material->get_instance_id());
+		}
 	}
 
 	std::string material_key(const TileMaterialData& m, bool hasColors, bool normalMap, bool forceUnshaded) const {
@@ -1443,6 +1862,14 @@ public:
 		append(image_identity(m.emissiveImage));
 		append(m.emissiveStrength);
 		append(m.light);
+		append(m.lightBeam);
+		append(m.lightTwoColours);
+		append(m.lightBelow);
+		append(m.lightFlash);
+		append(m.lightIntensity);
+		append(m.lightHours);
+		append(m.lightGroup.size());
+		key.append(m.lightGroup);
 		append(m.litShare);
 		append(m.unlit);
 		append(m.alphaMode);
@@ -1513,10 +1940,25 @@ Array surface_arrays(const TileSurfaceData& surface) {
 	if (surface.hasColors) {
 		arrays[Mesh::ARRAY_COLOR] = surface.colors;
 	}
+	if (!surface.ups.is_empty()) {
+		arrays[Mesh::ARRAY_CUSTOM0] = surface.ups;
+	}
 	return arrays;
 }
 
+/// The format flags surface_arrays needs.
+BitField<Mesh::ArrayFormat> surface_format(const TileSurfaceData& surface) {
+	return surface.ups.is_empty() ? 0 : Mesh::ARRAY_CUSTOM_RGB_FLOAT << Mesh::ARRAY_FORMAT_CUSTOM0_SHIFT;
+}
+
 } // namespace
+
+bool CesiumGDModelLoader::hides_differently(const TileFeatures& features, const HiddenFeatures* a, const HiddenFeatures* b) {
+	auto hides = [](const HiddenFeatures* hidden, const Dictionary& row) {
+		return hidden != nullptr && !hidden->values.empty() && hidden->values.count(feature_value(row, String::utf8(hidden->property.c_str()))) != 0;
+	};
+	return std::any_of(features.begin(), features.end(), [&](const Dictionary& row) { return hides(a, row) != hides(b, row); });
+}
 
 bool CesiumGDModelLoader::tile_mesh_casts_shadows(const TileBuildData& data) {
 	for (const TileSurfaceData& surface : data.surfaces) {
@@ -1549,9 +1991,10 @@ std::vector<Ref<ArrayMesh>> CesiumGDModelLoader::create_tile_meshes(const TileBu
 				shadowOnly->push_back(meshOfShadows);
 			}
 		}
-		mesh->add_surface_from_arrays(surface.primitiveType, surface_arrays(surface));
-		mesh->surface_set_material(mesh->get_surface_count() - 1, surface.lightSprites
-						? shared.light_sprite_material(surface.materialIndex)
+		mesh->add_surface_from_arrays(surface.primitiveType, surface_arrays(surface), TypedArray<Array>(), Dictionary(), surface_format(surface));
+		// (ups: the sprites, and the lamps that behave)
+		mesh->surface_set_material(mesh->get_surface_count() - 1, !surface.ups.is_empty()
+						? shared.light_shader_material(surface.materialIndex, surface.lightSprites)
 						: shared.material(surface.materialIndex, surface.hasColors, surface.hasNormals, surface.hasTangents, surface.primitiveType));
 	}
 	return meshes;

@@ -13,7 +13,7 @@ A Godot 4.7 GDExtension and addon for building digital twins of real places: str
 - **Volumetric clouds.** Up to three cloud layers (cumulus, stratocumulus, stratus; FEW to OVC) and a cirrus sheet, lit by the sun, moon and sky, drifting with the wind, casting shadows on the ground.
 - **Visibility and fog.** Meteorological visibility (haze) and a ground fog layer with base and top, in the sky, the aerial perspective and the clouds alike.
 - **Night lights.** Street lamps of the tiler's furniture layer glow and light the street near the camera, building windows light up by the local time of day, the city's light glows on the fog and clouds.
-- **Ocean.** FFT wind waves and whitecaps on the sea, waves breaking on the coast, sea state from the wind.
+- **Ocean.** FFT wind waves and whitecaps on the sea, surf on the beaches, sea state from the wind.
 - **Weather.** Rain, hail and snow particles around every camera, driven by the Atmosphere's Weather group.
 - **Airport lights.** Light materials glow (KHR_materials_emissive_strength) and each lamp gets a sprite that keeps
   its size and brightness with distance, so runway rows stay visible as points.
@@ -81,7 +81,10 @@ godot --headless --path . --script res://tests/test_multiview.gd   # multi-view 
 godot --headless --path . --script res://tests/test_lod_fade.gd    # soft changes between levels of detail
 godot --path . --audio-driver Dummy --resolution 64x64 --script res://tests/test_bounced_light.gd    # bounced light (needs a window)
 godot --headless --path . --script res://tests/test_night_lamps.gd  # street lamps at night
+godot --headless --path . --script res://tests/test_flood_lights.gd  # floodlights of an apron
 godot --headless --path . --script res://tests/test_packed_pieces.gd  # pieces shared by tiles, in packed files
+godot --headless --path . --script res://tests/test_tile_buildings.gd  # which building a ray hits, damaged buildings
+godot --headless --path . --script res://tests/test_beach_map.gd  # reading the sand from a terrain tile
 godot --headless --path . --script res://tests/test_shadow_stand_in.gd  # simple trees cast the shadows of detailed ones
 godot --headless --path . --script res://tests/test_eye_adaptation.gd  # brightness does not flicker with slow frames
 godot --path . res://scenes/multiview_demo.tscn                     # multi-view demo
@@ -346,23 +349,31 @@ After a camera jump, call `reset_history()` on the node to discard the temporal 
 
 `addons/cesium_godot/atmosphere/night_lights.gd`: add a **NightLights** node and set its `atmosphere`, `tileset` and `clock`. As the sun goes below `lights_on_elevation` (2°) it lights what the tiles already carry:
 
-- **Street lamps**: instanced models (EXT_mesh_gpu_instancing) at least `min_lamp_height` tall, made of `lamp_surfaces` (the tiler's `surface_material` `light`) and not already emissive. The lamp's head glows (`lamp_luminance`, cd/m²), each lamp gets a glow sprite that stays a few pixels wide and fades out at `sprite_fade` (m), and the `lamp_lights` lamps nearest the camera get a SpotLight3D (`lamp_intensity`, cd, inverse square) that lights the street below; each light follows its lamp's tile every frame (the floating origin moves the world under the camera). On screen the head and glow are at most `lamp_max_display` and a white street under a lamp at most `lamp_pool_max_display`, so the raised night exposure does not turn them into glare.
+- **Street lamps**: instanced models (EXT_mesh_gpu_instancing) at least `min_lamp_height` tall, made of `lamp_surfaces` (the tiler's `surface_material` `light`) and not already emissive; the post may be of another material when the light is right above its foot. The lamp's head glows (`lamp_luminance`, cd/m²), each lamp gets a glow sprite that stays a few pixels wide and fades out at `sprite_fade` (m), and the `lamp_lights` lamps nearest the camera get a SpotLight3D (`lamp_intensity`, cd, inverse square) that lights the street below; each light follows its lamp's tile every frame (the floating origin moves the world under the camera). On screen the head and glow are at most `lamp_max_display` and a white street under a lamp at most `lamp_pool_max_display`, so the raised night exposure does not turn them into glare.
 - **Lit windows**: textured `window_surfaces` (plaster, stone, brick facades) get an additive pass that lights the glass of their texture (dark, bluish texels; plain facades have none). A share of windows lights up by the local solar time (`window_lit_by_hour`), chosen per window, wall and building; some are cooler (LED, TV). `window_luminance` (cd/m²), at most `window_max_display` on screen.
 - **Lanterns**: every other lamp whose glass is a transparent or emissive material of `lamp_surfaces`, also when it is merged into the mesh of a tile, as in detailed districts. Each one gets an OmniLight3D (`lantern_intensity`, cd, reach `lantern_range`) that lights the walls and the street around it, up to `lantern_distance` from the camera. Flat panels at least `min_panel_width` wide are the lamps of tall road lights and get a SpotLight3D that lights the road below.
+- **Floodlights**: the tileset's own lights whose group ends in one of `flood_groups` (`airport/<code>/apron`, the lamps on the tall masts of an airport) light the ground: one SpotLight3D for each mast, in the middle of its lamps and the way their lenses face (`flood_intensity`, cd, reach `flood_range`), with shadows near the camera (`flood_shadow_distance`).
 - **City glow**: the lamps around the camera light the fog and the clouds from below (`Atmosphere.ground_glow_luminance`); `exposure_weight` of their light counts in the exposure, so the night stays readable.
+
+**Switching.** `set_light_group(group, level)` dims or switches off (0) a group: `city/street_lamps`, `city/windows`,
+`district/<name>` for a detailed district, or any group of the tileset's own lights (see Airport lights).
+`set_light_area(name, latitude, longitude, radius, level)` does so for the street lamps, lanterns, windows and rooms in a circle
+on the ground, up to 16 of them; `clear_light_area(name)` gives the light back. Lamp heads and rooms are switched mesh by mesh,
+by its middle. Runway and warning lights follow their groups only.
 
 Everything is in physical units times the Atmosphere's exposure: invisible by day, in proportion to the moonlight at night.
 
-## Ocean (sea and shore waves)
+## Ocean (sea and surf)
 
-`addons/cesium_godot/water/ocean/` draws the sea of a [tiler](https://github.com/Sanmopre/spain_tileset_generator) water layer (sea bodies tagged `osm_id = "coastline"` in the tile metadata) with FFT ocean waves and shore waves; rivers and lakes keep the tileset's `water_material`. Needs the Forward+ or Mobile renderer.
+`addons/cesium_godot/water/ocean/` draws the sea of a [tiler](https://github.com/Sanmopre/spain_tileset_generator) water layer (sea bodies tagged `osm_id = "coastline"` in the tile metadata) with FFT ocean waves and surf on the beaches; rivers and lakes keep the tileset's `water_material`. Needs the Forward+ or Mobile renderer.
 
 Add an **Ocean** node and set its `tileset`, `georeference` and (optionally) `atmosphere`. It:
 
 - gives each sea tile `ocean_material.tres` as it loads;
 - runs a GPU wave generator (`fft/`, from [GodotOceanWaves](https://github.com/2Retr0/GodotOceanWaves) by 2Retr0, MIT, see `fft/LICENSE`): four cascades (1500, 250, 67 and 17 m) of a JONSWAP/TMA spectrum, sampled by the tile UV (metres east/north). The sea triangles are coarse, so the waves shade the surface (normals, foam) instead of moving it. Each cascade fades out where it gets finer than a pixel and becomes surface roughness, so the sea does not sparkle from altitude;
 - sets the sea state from `sea_wind` (m/s: 5 slight, 10 moderate, 15 rough, 20+ very rough; default 12), or the Atmosphere's wind when stronger, which also gives the direction;
-- adds a **ShoreField** that finds the coastline (open edges of the sea tiles; a ray through the terrain just outside tells the coast from a cut between tiles, so it needs `create_physics_meshes`) and turns it, by jump flooding, into the distance to the coast in an 8 km square around the camera. The shader rolls wave fronts towards the coast there, breaks them into foam and ends them in a swash line. Coast next to land that is not loaded yet (out of view) gets its shore waves once it loads.
+- adds a **ShoreField** that finds the coastline (open edges of the sea tiles; a ray through the terrain just outside tells the coast from a cut between tiles) and which of it is **beach**: sand (`beach_classes`) in the land-cover map of the terrain just inside the edge, with nothing built on it. Jump flooding turns both into distances in an 8 km square around the camera, and rays over the water give the share of the open sea's waves that arrives at each beach (none in a harbour or behind a mole). Needs `build_ray_data` (with `create_physics_meshes` alone it finds the coast but no beaches);
+- draws **surf** on those beaches, and nowhere else. The fronts slow down and close up as the water gets shallow, each wave is a different height along its crest and breaks where that is ~0.8 of the depth, so the white water starts in patches; it leaves foam that dissolves into a torn net, and runs up and down over wet sand. Near the camera the wave mesh rises with it. Material parameters: `surf_period`, `surf_height` (calm and rough sea), `beach_slope` (a flatter beach breaks the waves farther out), `surf_width`, `swash_width`, `wet_sand_color`, `shallow_color`;
 - adds a **WakeField**: ships' wakes. `add_wake(node, length, beam)` follows a node (its −Z is the bow) and records its track fixed to the Earth; the field draws, in a 12 km square around the camera, the white churned water behind the stern (foam for a minute or two, then a smooth, lighter slick that widens and lasts ~10 minutes) and the Kelvin arms from the bow. `release_wake(id)` when the ship goes: its wake stays and fades. A jump (the node placed elsewhere at once) ends the track and starts a new one.
 
 The ocean material carries the meta `water = true`, for tools that classify surfaces (e.g. terrain height queries).
@@ -381,6 +392,15 @@ Materials whose glTF `extras` carry `light` are light materials (e.g. the airpor
 - `KHR_materials_emissive_strength` is read into the emission energy;
 - `Cesium3DTileset.light_emission_scale` multiplies their emission, also for the lights already loaded (e.g. brighter
   at night);
+- a lamp behaves as its material's `extras` say (the tiler's README, "Lights: directional, flashing, switchable"):
+  `light_beam` (the lens shines along its normal), `light_below` (another colour seen from below: a PAPI unit is white above
+  its angle and red below), `light_flash` (period, on, phase), `light_hours` (only at night or by day) and
+  `light_intensity` (how far it is seen). The colours come from the angle to each camera, so every view sees its own;
+- `light_group` is a path, such as `airport/SVQ/09-27/papi`. `set_light_group_level(group, level)` switches (0) or
+  dims every lamp whose path starts with `group`, also in tiles that load later; a longer path wins over a shorter one.
+  `get_light_groups()` lists those of the loaded tiles, `clear_light_group_levels()` sets all back to 1;
+- `update_lights(night, flash_time, extinction)` tells the lamps the time of day, the time of the flashes and the haze.
+  A NightLights node calls it every frame, with UTC as the flash time, so computers side by side flash together;
 - `light_sprites` (default on): each lamp also gets a camera-facing quad, built on the load worker. Its shader keeps
   it at least 4 px wide, dims it once it is larger than the lamp so distant rows stay points, and fades it out at
   6-15 km. Size and fade follow each camera's zoom (`reference_fov`, 75°).
@@ -392,6 +412,49 @@ With `build_ray_data` on, each tile's triangles and a BVH are built on the load 
 It gives the same hits as the physics shapes without their main-thread cost, which caused load hitches; use it for
 height-above-terrain and line-of-sight queries. `Cesium3DTile.get_ray_faces()` returns a tile's triangles from the same
 data. `GeoCamera.terrain_floor` and the ocean's ShoreField use it when it is on.
+
+Besides the place, a hit has the `node` and `surface`, and what the tile knows about it:
+
+- `surface_material`: the material's `surface_material` (glTF extras), e.g. `"asphalt"`;
+- `uv`: only on terrain with a map of land-cover classes (material meta `landcover_class_texture`);
+- `feature`: the properties of the feature hit (`EXT_mesh_features` or `EXT_instance_features` with `EXT_structural_metadata`), e.g. a
+  building's `ref`, `name` and `height`.
+
+### Anywhere: TerrainQueryLayer
+
+`raycast` only knows the tiles shown now. A tileset may also have a **query layer**: a folder `query/` with the ground,
+water, buildings, other built things and tree crowns in small files without pictures, made by `tiler query` of
+[spain_tileset_generator](https://github.com/Sanmopre/spain_tileset_generator) (format: its `contract/query.md`).
+`TerrainQueryLayer` answers from it anywhere, with nothing loaded or drawn, in earth-centred coordinates and doubles:
+
+```gdscript
+var layer := TerrainQueryLayer.new()
+layer.open("C:/tiles/madrid/query")
+var ground := layer.height(40.4126, -3.7089) # {height, surface_material, class, name, normal, position...}, {} = nothing there
+# origin and direction are ECEF (PackedFloat64Array); a sight line that 1.5 m of leaves stop
+var hit := layer.raycast(origin, direction, 0.0, 5000.0, TerrainQueryLayer.MASK_ALL, 1.5)
+```
+
+The mask chooses what stops a ray (`MASK_GROUND`, `WATER`, `BUILDING`, `OBJECT`, `TREE`, `BUSH`). Files are read when a ray
+first needs them, or ahead of that with `preload(latitude, longitude, megabytes)`; `memory_limit` bounds what stays in
+memory. `set_building_top(name, height)` removes what lies above a height from one building. The layer has to be on this
+computer: tilesets from a web server have none.
+
+## Single buildings: identity and damage
+
+Tilesets with detailed districts ([spain_tileset_generator](https://github.com/Sanmopre/spain_tileset_generator)) know their buildings one by one, and
+have damaged and collapsed versions of them. Add a **TileBuildings** node and set its `tileset`:
+
+```gdscript
+var ref := TileBuildings.ref_of_hit(tileset.raycast(from, to))   # which building is it?
+print(buildings.get_building(ref))                               # name, use, height, floors, year, state, place
+buildings.set_state(ref, "collapsed")                            # "damaged", "intact"
+```
+
+`building_at()` and `buildings_near()` find buildings by place, without loaded tiles. A state is a tileset of its own, added next to the tileset when it is
+asked for (`companion_added`; GeoViews loads it for the cameras of the tileset), and the intact building is left out with
+`Cesium3DTileset.hidden_features`: the values of `hidden_features_property` (`"ref"`) that tiles do not show, nor cast shadows or meet rays with. The
+loaded tiles are built again on the workers and change over together, in the same frame as the new building appears.
 
 ## Road traffic (optional module)
 

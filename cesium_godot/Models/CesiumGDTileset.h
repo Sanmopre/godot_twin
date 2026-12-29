@@ -15,13 +15,18 @@ using namespace godot;
 #endif
 
 #include "Cesium3DTilesSelection/Tileset.h"
+#include "Cesium3DTilesSelection/Tile.h"
+#include "CesiumGDModelLoader.h"
 #include <atomic>
+#include <future>
 #include <unordered_set>
 #include <memory>
+#include "Utils/TileLightState.h"
 #include "Utils/TileRayData.h"
 #include "Models/TileFader.h"
 
 class RemoteAssetAccessor;
+class GodotPrepareRenderResources;
 
 
 namespace Cesium3DTilesSelection {
@@ -118,8 +123,24 @@ public:
 	bool get_build_ray_data() const;
 	/// First hit of the segment from -> to (global coordinates) with the tiles shown now (with ray data),
 	/// skipping the tiles in `exclude`. {position, normal, node (the MeshInstance3D), surface (of node's mesh),
-	/// tile} or {} for no hit.
+	/// tile, surface_material (what it is made of, glTF material extras.surface_material, or ""), uv (the texture
+	/// coordinate there, only where the material has a land-cover class map), feature (the property table's row of what was hit, e.g. a building's name and height; {} without one)}
+	/// or {} for no hit.
 	Dictionary raycast(const Vector3& from, const Vector3& to, const Array& exclude);
+
+	/// Leaves features out of the tiles, e.g. single buildings: those whose property `hidden_features_property` has one
+	/// of these values. They are neither drawn nor hit by rays or collisions, and cast no shadow. The tiles loaded
+	/// already are built again on the load workers and change together a few frames later (is_hiding_features).
+	void set_hidden_features(const PackedStringArray& values);
+	PackedStringArray get_hidden_features() const;
+	void set_hidden_features_property(const String& property);
+	String get_hidden_features_property() const;
+	/// True while loaded tiles still show the hidden features of before the last change.
+	bool is_hiding_features() const { return this->m_hiddenDirty || !this->m_rebuilds.empty(); }
+	/// The features hidden now (load workers too); null = none ever were.
+	std::shared_ptr<const HiddenFeatures> hidden_features() const { return std::atomic_load(&this->m_hidden); }
+	/// A tile was created that was built with other hidden features than those of now (main thread).
+	void hidden_features_outdated() { this->m_hiddenDirty = true; }
 
 	void set_ignore_khr_materials_unlit(bool ignore);
 
@@ -147,6 +168,19 @@ public:
 	/// their KHR_materials_emissive_strength. Applies to the lights loaded already too, e.g. for a night boost.
 	void set_light_emission_scale(double scale);
 	double get_light_emission_scale() const;
+	/// Brightness (0 = off, 1 = full) of the lights whose glTF extras.light_group is `group` or starts with "group/";
+	/// the longest group set decides. Applies to the lights loaded already and to those of tiles still to come.
+	void set_light_group_level(const String& group, double level);
+	double get_light_group_level(const String& group) const;
+	/// Forgets the levels set: everything on.
+	void clear_light_group_levels();
+	/// The levels set: group -> level.
+	Dictionary get_light_group_levels() const;
+	/// The groups of the lights loaded now, sorted.
+	PackedStringArray get_light_groups() const;
+	/// 0 by day .. 1 at night, for the lights with extras.light_hours; the time (s) of the flashing ones; and the
+	/// extinction (1/m) of the air between the lights and the camera. NightLights sets them every frame.
+	void update_lights(double night, double flash_time, double extinction);
 	/// Draws each lamp of a light material also as a sprite at least a few pixels wide (tiles loaded after a change).
 	void set_light_sprites(bool enabled);
 	bool get_light_sprites() const;
@@ -159,6 +193,9 @@ public:
 	std::vector<uint64_t>& light_materials() { return m_lightMaterials; }
 	/// The light sprites' shader, created on first use (main thread).
 	Ref<Shader> light_sprite_shader();
+	/// The shader of the lamps that depend on the viewer or the time, created on first use (main thread).
+	Ref<Shader> light_lamp_shader();
+	const TileLightState& light_state() const { return m_lightState; }
 
 	void set_show_hierarchy(bool show);
 
@@ -253,6 +290,22 @@ private:
 	bool m_rayTargetsDirty = true;
 	void update_ray_targets();
 
+	String m_hiddenProperty = "ref";
+	PackedStringArray m_hiddenValues;
+	std::shared_ptr<const HiddenFeatures> m_hidden;
+	bool m_hiddenDirty = false;
+	void hidden_features_changed();
+	/// A loaded tile being built again without the hidden features. It holds the tile, so its content stays.
+	struct TileRebuild {
+		CesiumUtility::IntrusivePointer<const Cesium3DTilesSelection::Tile> tile;
+		std::future<std::unique_ptr<TileBuildData>> data;
+	};
+	std::vector<TileRebuild> m_rebuilds;
+	std::shared_ptr<GodotPrepareRenderResources> m_renderResources;
+	/// Starts the rebuilds that are due, and swaps the tiles in once all of them are done.
+	void update_hidden_features();
+	void cancel_rebuilds();
+
 	bool m_ignoreKhrMaterialsUnlit = false;
 
 	std::atomic<int32_t> m_instancingMode{ INSTANCING_MULTIMESH };
@@ -260,7 +313,7 @@ private:
 	std::atomic<double> m_instancingCellSize{ 0.0 };
 
 	Ref<Material> m_waterMaterial;
-	double m_lightEmissionScale = 1.0;
+	TileLightState m_lightState;
 	bool m_lightSprites = true;
 	double m_lodFadeSeconds = 0.0;
 	TileFader m_fader;
@@ -268,6 +321,9 @@ private:
 	void fade_changes(const std::unordered_set<const Cesium3DTilesSelection::Tile*>& before, const std::vector<const Cesium3DTilesSelection::Tile*>& gone);
 	static Cesium3DTile* node_of(const Cesium3DTilesSelection::Tile& tile);
 	Ref<Shader> m_lightSpriteShader;
+	Ref<Shader> m_lightLampShader;
+	/// Brings the loaded light materials up to m_lightState; `flashingOnly`: only the time of the flashing ones changed.
+	void refresh_lights(bool flashingOnly = false);
 	std::vector<uint64_t> m_lightMaterials;
 
 	String m_url{};

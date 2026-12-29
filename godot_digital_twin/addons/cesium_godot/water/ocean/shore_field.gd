@@ -1,17 +1,21 @@
 class_name ShoreField
 extends Node
-## Distance to the coast around the camera, for the shore waves of the ocean shader.
+## Distance to the coast and to the nearest beach around the camera, for the surf of the ocean shader.
 ##
 ## The coastline is found on the sea tiles themselves: an open edge of a sea mesh (an edge of only one triangle) is
 ## either the coast or a cut between two sea tiles (or the edge of the sea data). Edges open in two loaded sea tiles
 ## are cuts. The others are told apart by a ray down a little outside the edge: another sea tile there, or the
 ## lowered sea floor (the fetcher's SEA_FLOOR_M (fetch_core), ~5 m under the water) = a cut; land, or a river or lake over land
 ## = coast. Where nothing is loaded (land out of view, a neighbouring sea tile not loaded yet) the edge is
-## undecided and probed again every `retry_interval`, within the frame budget. Only
+## undecided and probed again every `retry_interval`, within the frame budget.
+## A coast edge is a beach when the terrain's land-cover map (material meta "landcover_class_texture") says one of
+## `beach_classes` (sand) just inside it; quays, moles, rocks and piers over sand are not. Only
 ## coast edges are drawn (black lines on white) into a SubViewport covering `extent` metres around the camera, over
 ## the sea tiles' own triangles (magenta: green 0 = sea), and a jump-flood compute pass turns them into the signed
-## distance (m) from every pixel to the coast: positive on the sea, negative elsewhere (land, or no sea tile loaded). Unloaded tiles thus
-## never make false coasts: they just have no shore waves until they load.
+## distance (m) from every pixel to the coast: positive on the sea, negative elsewhere (land, or no sea tile loaded). A second flood gives
+## the distance to the nearest beach and the share of the open sea's waves that arrives there: none in harbour basins, behind
+## moles and in front of walls (`shore_surf`: the surf). Unloaded tiles thus
+## never make false coasts: they just have no surf until they load.
 ##
 ## Each tile is processed once, in its own east/north frame (cached MeshInstance2D), and placed in the field with a
 ## Transform2D. The field is redrawn when the camera has moved `recenter_distance` from its centre or the coastline
@@ -24,6 +28,9 @@ extends Node
 const JFA_SHADER := preload("shore_jfa.glsl")
 const HEIGHT_BIAS := 8.0
 const EARTH_RADIUS := 6371000.0
+## Colours of the coast lines in the mask (multiplied: a wall stays a wall where a beach touches it).
+const WALL := Color(0.0, 1.0, 1.0)
+const BEACH := Color(0.6, 1.0, 1.0)
 
 @export var georeference: CesiumGeoreference
 @export var tileset: Cesium3DTileset
@@ -36,7 +43,7 @@ const EARTH_RADIUS := 6371000.0
 @export var recenter_distance := 1500.0
 ## Seconds between two rebuilds at most.
 @export var min_rebuild_interval := 0.5
-## Distances are clamped to this (m): beyond it there are no shore waves anyway.
+## Distances are clamped to this (m): beyond it there is no surf anyway.
 @export var max_distance := 1000.0
 ## Milliseconds per frame spent finding the coastline of newly loaded sea tiles.
 @export var budget_ms := 3.0
@@ -46,6 +53,12 @@ const EARTH_RADIUS := 6371000.0
 @export var land_threshold := 2.5
 ## Seconds before probing undecided edges again (land beside them not loaded yet, e.g. behind the camera).
 @export var retry_interval := 1.0
+## Land-cover classes of a beach (classes.yaml of the tileset generator: 10 = sand, beaches, dunes).
+@export var beach_classes := PackedInt32Array([10])
+## Surf reaches this far from a beach at most (m).
+@export var surf_reach := 220.0
+## A direction counts as open sea with this much water in it (m).
+@export var open_sea_fetch := 1000.0
 
 ## Sea tiles (MeshInstance3D) to use; kept by Ocean.
 var sea_tiles: Array[MeshInstance3D] = []
@@ -81,9 +94,28 @@ var _pipeline: RID
 var _sampler: RID
 var _seeds: Array[RID] = []
 var _distance: RID
+var _surf: RID
+var _surf_blur: RID
 var _sets: Array[RID] = []
 var _mask_rd := RID()
 var _distance_texture: Texture2DRD
+var _surf_texture: Texture2DRD
+var _class_maps := {}  # terrain tile instance id -> _ClassMap (null: it has none)
+
+
+## The land-cover classes of a terrain tile on the CPU, and where a point of the tile lies in their map.
+class _ClassMap:
+	var image: Image
+	var u: Vector4  # u = dot(u, (point in the tile's space, 1)), so v
+	var v: Vector4
+
+	func at(p: Vector3) -> int:
+		return at_uv(Vector2(u.dot(Vector4(p.x, p.y, p.z, 1.0)), v.dot(Vector4(p.x, p.y, p.z, 1.0))))
+
+	func at_uv(uv: Vector2) -> int:
+		var x := clampi(int(uv.x * image.get_width()), 0, image.get_width() - 1)
+		var y := clampi(int(uv.y * image.get_height()), 0, image.get_height() - 1)
+		return roundi(image.get_pixel(x, y).r * 255.0)
 
 
 ## The coastline of one sea tile, in the east/north frame at `origin` (ECEF, the georeference origin when the tile
@@ -109,6 +141,8 @@ class _TileCoast:
 	var job := {}
 	## Coast segments in the tile frame (metres east/north), flattened pairs.
 	var coast: PackedVector2Array = []
+	## Per coast segment: 1 = beach.
+	var beach: PackedByteArray = []
 	var coast_drawn := 0
 
 
@@ -129,7 +163,7 @@ void fragment() { COLOR = vec4(1.0, 0.0, UV.x - height_ref + %.1f, 1.0); }
 """ % HEIGHT_BIAS
 	_fill_material = ShaderMaterial.new()
 	_fill_material.shader = fill_shader
-	# Coast lines multiply: red 0 (= coast), green and blue (sea and its height) kept
+	# Coast lines multiply: red 0 (= coast; a beach: between 0 and 0.5, WALL and BEACH), green and blue (sea and its height) kept
 	_coast_material = CanvasItemMaterial.new()
 	_coast_material.blend_mode = CanvasItemMaterial.BLEND_MODE_MUL
 	var bg := ColorRect.new()
@@ -152,11 +186,14 @@ func _exit_tree() -> void:
 	if material:
 		material.set_shader_parameter(&"shore_enabled", false)
 		material.set_shader_parameter(&"shore_distance", null)
+		material.set_shader_parameter(&"shore_surf", null)
 	if _distance_texture:
 		_distance_texture.texture_rd_rid = RID()
+	if _surf_texture:
+		_surf_texture.texture_rd_rid = RID()
 	if _rd == null:
 		return
-	for rid in _sets + _seeds + [_distance, _pipeline, _shader, _sampler]:
+	for rid in _sets + _seeds + [_distance, _surf, _surf_blur, _pipeline, _shader, _sampler]:
 		if rid.is_valid():
 			_rd.free_rid(rid)
 	_sets.clear()
@@ -177,6 +214,14 @@ func coast_segment_count() -> int:
 	var n := 0
 	for id in _tiles:
 		n += _tiles[id].coast.size() / 2
+	return n
+
+
+## Number of those that are beaches (for tests).
+func beach_segment_count() -> int:
+	var n := 0
+	for id in _tiles:
+		n += _tiles[id].beach.count(1)
 	return n
 
 
@@ -215,15 +260,34 @@ func field_height_at_ecef(ecef: PackedFloat64Array) -> float:
 	return _field_at_ecef(ecef, 1)
 
 
+## The surf at an ECEF point: x the distance to the nearest beach (m, positive on the sea), y the share (0..1) of the open
+## sea's waves that breaks there. Read back from the GPU (slow: for tests and tools). NAN outside the field.
+func surf_at_ecef(ecef: PackedFloat64Array) -> Vector2:
+	var px := _pixel_at_ecef(ecef)
+	if px.x < 0:
+		return Vector2(NAN, NAN)
+	var data := _rd.texture_get_data(_surf, 0)
+	var at := (px.y * size + px.x) * 4
+	return Vector2(data.decode_half(at), data.decode_half(at + 2))
+
+
 func _field_at_ecef(ecef: PackedFloat64Array, channel: int) -> float:
-	if not _ready_field:
+	var px := _pixel_at_ecef(ecef)
+	if px.x < 0:
 		return NAN
+	var data := _rd.texture_get_data(_distance, 0)
+	return data.decode_float(((px.y * size + px.x) * 2 + channel) * 4)
+
+
+## The field's pixel at an ECEF point; (-1, -1) outside it.
+func _pixel_at_ecef(ecef: PackedFloat64Array) -> Vector2i:
+	if not _ready_field:
+		return Vector2i(-1, -1)
 	var d := Vector3(ecef[0] - _field_center[0], ecef[1] - _field_center[1], ecef[2] - _field_center[2])
 	var px := Vector2(d.dot(_field_east), -d.dot(_field_north)) / extent * size + Vector2(size, size) * 0.5
 	if px.x < 0 or px.y < 0 or px.x >= size or px.y >= size:
-		return NAN
-	var data := _rd.texture_get_data(_distance, 0)
-	return data.decode_float(((int(px.y) * size + int(px.x)) * 2 + channel) * 4)
+		return Vector2i(-1, -1)
+	return Vector2i(px)
 
 
 func _process(_delta: float) -> void:
@@ -245,7 +309,7 @@ func _process(_delta: float) -> void:
 		_last_build_ms = now
 		_dirty = false
 		# a redraw keeps the centre; a move is a whole number of pixels: the grid stays where it was on the ground, so
-		# the distances (shore wave fronts, where the wave mesh ends) do not jump with each rebuild
+		# the distances (wave fronts, where the wave mesh ends) do not jump with each rebuild
 		_build_mask(_snapped_center(origin) if moved else _center_ecef)
 
 
@@ -308,7 +372,6 @@ func _make_tile(tile: MeshInstance3D) -> _TileCoast:
 	tc.north = frame[1]
 	tc.up = frame[2]
 	tc.node = MeshInstance2D.new()
-	tc.node.self_modulate = Color(0.0, 1.0, 1.0)
 	tc.node.material = _coast_material
 	tc.node.z_index = 1  # coast lines over every tile's sea
 	_viewport.add_child(tc.node)
@@ -469,6 +532,7 @@ func _probe(tc: _TileCoast, start_us: int) -> void:
 		elif is_finite(float(h)) and float(h) - edge_h > -land_threshold:
 			tc.coast.append(Vector2(a.dot(tc.east), a.dot(tc.north)))
 			tc.coast.append(Vector2(b.dot(tc.east), b.dot(tc.north)))
+			tc.beach.append(1 if _is_beach(basis * ((a + b) * 0.5 + shift), probe, up_e) else 0)
 		i += 3
 	tc.pending = left
 	tc.pending_keys = left_keys
@@ -490,7 +554,7 @@ func _terrain_height(space: PhysicsDirectSpaceState3D, query: PhysicsRayQueryPar
 		if hit.is_empty():
 			if not _warned_no_physics and tileset and not tileset.create_physics_meshes:
 				_warned_no_physics = true
-				push_warning("ShoreField: the tileset has neither ray data (build_ray_data) nor physics meshes (create_physics_meshes): no shore waves")
+				push_warning("ShoreField: the tileset has neither ray data (build_ray_data) nor physics meshes (create_physics_meshes): no surf")
 			return null
 		var tile: MeshInstance3D = null
 		if hit.collider is Node:
@@ -521,6 +585,92 @@ func _terrain_height_rays(p: Vector3, up_e: Vector3) -> Variant:
 	return null
 
 
+## True when the ground from the coast edge at `edge` to the probe point `probe` is mostly sand (`beach_classes`). What stands
+## on it (a quay, a building) is hit first and has no land-cover map: not a beach.
+func _is_beach(edge: Vector3, probe: Vector3, up_e: Vector3) -> bool:
+	if tileset == null or not tileset.build_ray_data:
+		return false
+	var sand := 0
+	for f in [0.15, 0.35, 0.65, 1.0]:
+		var p := edge.lerp(probe, f)
+		var exclude := []
+		for attempt in 4:
+			var hit: Dictionary = tileset.raycast(p + up_e * 300.0, p - up_e * 300.0, exclude)
+			if hit.is_empty():
+				break
+			var tile := hit.tile as MeshInstance3D
+			if _is_water_tile(tile):
+				exclude.append(tile)
+				continue
+			var map := _class_map(tile)
+			if map:
+				var c: int = map.at_uv(hit.uv) if hit.has("uv") else map.at(tile.global_transform.affine_inverse() * (hit.position as Vector3))
+				if beach_classes.has(c):
+					sand += 1
+			break
+	return sand >= 2
+
+
+## The land-cover map of a terrain tile, read once (null: the tile has none).
+func _class_map(tile: MeshInstance3D) -> _ClassMap:
+	var id := tile.get_instance_id()
+	if _class_maps.has(id):
+		return _class_maps[id]
+	var map: _ClassMap = null
+	for s in (tile.mesh.get_surface_count() if tile.mesh else 0):
+		var m := tile.mesh.surface_get_material(s)
+		if m == null or not m.has_meta(&"landcover_class_texture"):
+			continue
+		var arrays := tile.mesh.surface_get_arrays(s)
+		if arrays[Mesh.ARRAY_TEX_UV] == null:
+			continue
+		var image := (m.get_meta(&"landcover_class_texture") as Texture2D).get_image()
+		if image == null:
+			continue
+		if image.is_compressed():
+			image.decompress()
+		map = _ClassMap.new()
+		map.image = image
+		var fit := _fit_uv(arrays[Mesh.ARRAY_VERTEX], arrays[Mesh.ARRAY_TEX_UV])
+		map.u = fit[0]
+		map.v = fit[1]
+		break
+	_class_maps[id] = map
+	tile.tree_exiting.connect(_forget_class_map.bind(id), CONNECT_ONE_SHOT)
+	return map
+
+
+func _forget_class_map(id: int) -> void:
+	_class_maps.erase(id)
+
+
+## The affine maps from a terrain tile's vertices to u and to v (least squares; the texture lies flat over the tile).
+static func _fit_uv(vertices: PackedVector3Array, uvs: PackedVector2Array) -> Array[Vector4]:
+	var mean := Vector3.ZERO
+	var mean_uv := Vector2.ZERO
+	for i in vertices.size():
+		mean += vertices[i] / vertices.size()
+		mean_uv += uvs[i] / uvs.size()
+	var ata := Basis(Vector3.ZERO, Vector3.ZERO, Vector3.ZERO)
+	var bu := Vector3.ZERO
+	var bv := Vector3.ZERO
+	for i in vertices.size():
+		var d := vertices[i] - mean
+		ata.x += d * d.x
+		ata.y += d * d.y
+		ata.z += d * d.z
+		bu += d * (uvs[i].x - mean_uv.x)
+		bv += d * (uvs[i].y - mean_uv.y)
+	var e := (ata.x.x + ata.y.y + ata.z.z) * 1e-5 + 1e-9  # a level tile says nothing about the vertical
+	ata.x.x += e
+	ata.y.y += e
+	ata.z.z += e
+	var inv := ata.inverse()
+	var u := inv * bu
+	var v := inv * bv
+	return [Vector4(u.x, u.y, u.z, mean_uv.x - u.dot(mean)), Vector4(v.x, v.y, v.z, mean_uv.y - v.dot(mean))]
+
+
 func _is_water_tile(tile: MeshInstance3D) -> bool:
 	if tile.material_override == material:
 		return true
@@ -534,6 +684,7 @@ func _draw_tile(tc: _TileCoast) -> void:
 	tc.coast_drawn = tc.coast.size()
 	var half := extent / size * 0.75
 	var verts := PackedVector2Array()
+	var colors := PackedColorArray()
 	for i in range(0, tc.coast.size(), 2):
 		var a := tc.coast[i]
 		var b := tc.coast[i + 1]
@@ -545,11 +696,14 @@ func _draw_tile(tc: _TileCoast) -> void:
 		a -= t
 		b += t
 		verts.append_array([a - n, b - n, b + n, a - n, b + n, a + n])
+		var c := BEACH if tc.beach[i / 2] else WALL
+		colors.append_array([c, c, c, c, c, c])
 	var mesh := ArrayMesh.new()
 	if not verts.is_empty():
 		var arrays := []
 		arrays.resize(Mesh.ARRAY_MAX)
 		arrays[Mesh.ARRAY_VERTEX] = verts
+		arrays[Mesh.ARRAY_COLOR] = colors
 		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 	tc.node.mesh = mesh
 
@@ -628,7 +782,7 @@ static func _enu_at(ecef: PackedFloat64Array) -> Array[Vector3]:
 func _init_compute() -> void:
 	_rd = RenderingServer.get_rendering_device()
 	if _rd == null:
-		push_warning("ShoreField: no RenderingDevice (Compatibility renderer?): no shore waves")
+		push_warning("ShoreField: no RenderingDevice (Compatibility renderer?): no surf")
 		return
 	var spirv: RDShaderSPIRV = JFA_SHADER.get_spirv()
 	_shader = _rd.shader_create_from_spirv(spirv)
@@ -641,7 +795,7 @@ func _init_compute() -> void:
 	var fmt := RDTextureFormat.new()
 	fmt.width = size
 	fmt.height = size
-	fmt.format = RenderingDevice.DATA_FORMAT_R32G32_SFLOAT
+	fmt.format = RenderingDevice.DATA_FORMAT_R16G16B16A16_SINT
 	fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_STORAGE_BIT
 	for i in 2:
 		_seeds.append(_rd.texture_create(fmt, RDTextureView.new()))
@@ -657,8 +811,17 @@ func _init_compute() -> void:
 	_distance = _rd.texture_create(dfmt, RDTextureView.new(), [init.to_byte_array()])
 	_distance_texture = Texture2DRD.new()
 	_distance_texture.texture_rd_rid = _distance
+	dfmt.format = RenderingDevice.DATA_FORMAT_R16G16_SFLOAT  # distance to the beach, surf
+	var no_surf := PackedByteArray()
+	no_surf.resize(size * size * 4)
+	no_surf.fill(0)
+	_surf = _rd.texture_create(dfmt, RDTextureView.new(), [no_surf])
+	_surf_blur = _rd.texture_create(dfmt, RDTextureView.new())
+	_surf_texture = Texture2DRD.new()
+	_surf_texture.texture_rd_rid = _surf
 	if material:
 		material.set_shader_parameter(&"shore_distance", _distance_texture)
+		material.set_shader_parameter(&"shore_surf", _surf_texture)
 
 
 func _make_sets(mask_rd: RID) -> void:
@@ -684,7 +847,15 @@ func _make_sets(mask_rd: RID) -> void:
 		dist.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
 		dist.binding = 3
 		dist.add_id(_distance)
-		_sets.append(_rd.uniform_set_create([mask, s_in, s_out, dist], _shader, 0))
+		var surf := RDUniform.new()
+		surf.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+		surf.binding = 4
+		surf.add_id(_surf)
+		var blur := RDUniform.new()
+		blur.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+		blur.binding = 5
+		blur.add_id(_surf_blur)
+		_sets.append(_rd.uniform_set_create([mask, s_in, s_out, dist, surf, blur], _shader, 0))
 
 
 func _flood() -> void:
@@ -707,8 +878,9 @@ func _flood() -> void:
 		_dispatch(cl, current, 1, step, px_size, groups)  # reads seeds[current], writes seeds[1 - current]
 		current = 1 - current
 		step /= 2
-	_rd.compute_list_add_barrier(cl)
-	_dispatch(cl, current, 2, 0, px_size, groups)
+	for mode in [2, 3, 4, 5]:  # distance, surf, its blur along x and y
+		_rd.compute_list_add_barrier(cl)
+		_dispatch(cl, current, mode, 0, px_size, groups)
 	_rd.compute_list_end()
 	# the material samples the new field from this frame on, in the mask's frame
 	_field_center = _center_ecef
@@ -718,13 +890,15 @@ func _flood() -> void:
 
 func _dispatch(cl: int, set_index: int, mode: int, step: int, px_size: float, groups: int) -> void:
 	var pc := PackedByteArray()
-	pc.resize(24)
+	pc.resize(32)
 	pc.encode_s32(0, mode)
 	pc.encode_s32(4, step)
 	pc.encode_float(8, px_size)
 	pc.encode_float(12, max_distance)
 	pc.encode_float(16, _height_ref)
 	pc.encode_float(20, HEIGHT_BIAS)
+	pc.encode_float(24, surf_reach)
+	pc.encode_float(28, open_sea_fetch)
 	_rd.compute_list_bind_uniform_set(cl, _sets[set_index], 0)
 	_rd.compute_list_set_push_constant(cl, pc, pc.size())
 	_rd.compute_list_dispatch(cl, groups, groups, 1)

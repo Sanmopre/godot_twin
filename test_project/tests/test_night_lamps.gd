@@ -1,7 +1,8 @@
 extends SceneTree
 ## Headless test of NightLights with street lamps, on a small tileset written by the test: three instanced lamps, each a post
-## and a bulb of the surface material "light". With and without Cesium3DTileset.lod_fade_seconds (which cuts instanced models
-## in pieces, one per material) there are three lamps, and their light is at the top of the post.
+## (of the surface material "light" or "painted_metal") and a bulb of "light". With and without
+## Cesium3DTileset.lod_fade_seconds (which cuts instanced models in pieces, one per material) there are three lamps, and
+## their light is at the top of the post.
 ##
 ## Usage (exit code 0 = pass, 1 = fail):
 ##   godot --headless --path test_project --script res://tests/test_night_lamps.gd
@@ -23,14 +24,15 @@ func _initialize() -> void:
 
 func _run() -> void:
 	Engine.max_fps = 60
-	_write_tileset()
-	for seconds in [0.0, 0.5]:
-		await _count(seconds)
+	for post in ["light", "painted_metal"]:
+		_write_tileset(post)
+		for seconds in [0.0, 0.5]:
+			await _count(seconds, post)
 	print("[lamps] %s" % ("PASS" if _failures.is_empty() else "FAIL: " + ", ".join(_failures)))
 	quit(0 if _failures.is_empty() else 1)
 
 
-func _count(fade: float) -> void:
+func _count(fade: float, post: String) -> void:
 	var scene := Node3D.new()
 	root.add_child(scene)
 	var georeference := CesiumGeoreference.new()
@@ -56,7 +58,7 @@ func _count(fade: float) -> void:
 		await process_frame
 	for i in 5:
 		await process_frame
-	var what := "with lod_fade_seconds %.1f" % fade
+	var what := "post of %s, lod_fade_seconds %.1f" % [post, fade]
 	_check(lights.lamp_count == PLACES.size(), "%s: %d lamps" % [what, lights.lamp_count])
 	_check(lights._lamp_lit_materials.size() == 1, "%s: the bulb is the light" % what)
 	scene.queue_free()
@@ -64,7 +66,7 @@ func _count(fade: float) -> void:
 
 
 ## tileset.json with one tile, lamps.gltf: boxes for the post and the bulb, instanced (EXT_mesh_gpu_instancing).
-func _write_tileset() -> void:
+func _write_tileset(post: String) -> void:
 	DirAccess.make_dir_recursive_absolute(FOLDER)
 	var data := PackedByteArray()
 	var views := []
@@ -86,11 +88,11 @@ func _write_tileset() -> void:
 				"type": "VEC3", "min": [box.position.x, box.position.y, box.position.z], "max": [box.end.x, box.end.y, box.end.z]})},
 			"indices": add.call(sides.to_byte_array(), {"componentType": 5125, "count": sides.size(), "type": "SCALAR"})})
 	var places := add.call(PackedVector3Array(PLACES).to_byte_array(), {"componentType": 5126, "count": PLACES.size(), "type": "VEC3"}) as int
-	var material := func(colour: Array) -> Dictionary:
-		return {"pbrMetallicRoughness": {"baseColorFactor": colour}, "extras": {"surface_material": "light"}}
+	var material := func(colour: Array, surface: String) -> Dictionary:
+		return {"pbrMetallicRoughness": {"baseColorFactor": colour}, "extras": {"surface_material": surface}}
 	_write("lamps.gltf", {"asset": {"version": "2.0"}, "extensionsUsed": ["EXT_mesh_gpu_instancing"], "scene": 0, "scenes": [{"nodes": [0]}],
 		"nodes": [{"mesh": 0, "extensions": {"EXT_mesh_gpu_instancing": {"attributes": {"TRANSLATION": places}}}}],
-		"meshes": [{"primitives": primitives, "extras": {"prototype": "lamp"}}], "materials": [material.call([0.1, 0.1, 0.1, 1]), material.call([1, 0.9, 0.7, 1])],
+		"meshes": [{"primitives": primitives, "extras": {"prototype": "lamp"}}], "materials": [material.call([0.1, 0.1, 0.1, 1], post), material.call([1, 0.9, 0.7, 1], "light")],
 		"accessors": accessors, "bufferViews": views,
 		"buffers": [{"byteLength": data.size(), "uri": "data:application/octet-stream;base64," + Marshalls.raw_to_base64(data)}]})
 	var sample: Dictionary = JSON.parse_string(FileAccess.get_file_as_string("res://tilesets/sample_city/two_levels.json"))

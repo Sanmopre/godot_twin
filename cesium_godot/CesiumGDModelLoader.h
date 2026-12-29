@@ -22,6 +22,7 @@ class MeshInstance3D;
 
 //Do not trust the compiler to delete this, we'll need it if REAL_T is double
 #include "Utils/CesiumMathUtils.h"
+#include "Utils/TileLightState.h"
 #include "Utils/TileRayData.h"
 #include "Utils/TileResourceCache.h"
 #include <memory>
@@ -37,10 +38,23 @@ class MeshInstance3D;
 #include <godot_cpp/classes/multi_mesh.hpp>
 #include <godot_cpp/variant/aabb.hpp>
 #include <godot_cpp/variant/packed_float32_array.hpp>
+#include <godot_cpp/variant/dictionary.hpp>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
+
+/// The features (EXT_mesh_features, EXT_instance_features) left out of the tiles: those whose `property` in the
+/// property table (EXT_structural_metadata) has one of `values`. Never changed once shared with the load workers.
+struct HiddenFeatures {
+	std::string property;
+	std::unordered_set<std::string> values;
+	bool operator==(const HiddenFeatures& other) const { return values == other.values && (values.empty() || property == other.property); }
+};
+
+/// The rows of a tile's property tables, one after the other: {property name: value (text, number or bool)}.
+using TileFeatures = std::vector<Dictionary>;
 
 /// One Godot surface: every glTF primitive (and GPU instance) that shares a
 /// material and vertex layout, baked into tile-local coordinates.
@@ -61,12 +75,21 @@ struct TileSurfaceData {
 	PackedVector2Array uv1;
 	PackedColorArray colors;
 	PackedInt32Array indices;
+	/// The feature of each vertex (index into TileBuildData::features, -1 = none), or empty when the surface has none.
+	std::vector<int32_t> features;
 	/// Light sprites (TileBuildOptions::lightSprites): a camera-facing quad per lamp of a light material, all four
 	/// vertices at the lamp's centre, UV = the corner (0..1), UV2.x = the lamp's radius (m).
 	bool lightSprites = false;
 	/// glTF material extras.ray_only: part of the ray and collision data, never drawn. A simple stand-in for detail
 	/// that is drawn instanced, which has no ray data of its own (window panes in front of the rooms of a building).
 	bool rayOnly = false;
+	/// Its ray data keeps the texture coordinates (materials with a land-cover class map).
+	bool rayUv = false;
+	/// TileMaterialData::surfaceMaterial of its material.
+	std::string surfaceMaterial;
+	/// Light materials that behave (TileMaterialData::behaves) and light sprites: the up direction (away from the Earth)
+	/// at each vertex, 3 floats. Goes to CUSTOM0.
+	PackedFloat32Array ups;
 	/// glTF material extras.shadow_only: drawn into the shadow maps and nowhere else, and no part of the ray and collision
 	/// data. It stands in for surfaces with extras.shadow_stand_in, which then cast no shadow of their own.
 	bool shadowOnly = false;
@@ -102,6 +125,23 @@ struct TileMaterialData {
 	/// glTF material extras.light == true: a light fixture (e.g. airport lights), whose emission the tileset
 	/// also scales by its light_emission_scale.
 	bool light = false;
+	/// glTF material extras.light_group: a path of names, e.g. "airport/SVQ/09-27/papi". The tileset switches lights by
+	/// the start of the path (Cesium3DTileset::set_light_group_level). Kept as meta "light_group", on any material.
+	std::string lightGroup;
+	/// extras.light_beam [horizontal, vertical]: half angles (degrees) at which the light has fallen to half. The lamp is
+	/// then a flat lens that shines along its normal. 0: it shines to all sides.
+	Vector2 lightBeam;
+	/// extras.light_below [r, g, b] (linear): the colour seen from below the beam's axis (a PAPI unit's red).
+	bool lightTwoColours = false;
+	Color lightBelow = Color(0, 0, 0, 1); // sRGB, like emissive
+	/// extras.light_flash [period, on, phase] (s): the lamp is lit while (time - phase) mod period < on. x = 0: steady.
+	Vector3 lightFlash;
+	/// extras.light_intensity: its light compared with an ordinary runway lamp (1): how far its sprite is seen.
+	float lightIntensity = 1.0f;
+	/// extras.light_hours: 0 always, 1 "night", 2 "day".
+	int32_t lightHours = 0;
+	/// Whether its look depends on the viewer or the time: drawn by the lamp shader instead of a StandardMaterial3D.
+	bool behaves() const { return light && (lightBeam.x > 0.0f || lightTwoColours || lightFlash.x > 0.0f); }
 	/// glTF material extras.lit_share (0..1): a window with somebody at home, whose emission (its lit room) shows at
 	/// night while more than this share of the windows is lit. Kept as meta "lit_share"; dark until NightLights lights it.
 	/// Below 0: not a window of that kind.
@@ -121,15 +161,17 @@ struct TileMaterialOptions {
 	bool ignoreUnlit = false;
 	/// Replaces every surface whose glTF material has extras.water == true (null = keep the glTF material).
 	Ref<Material> waterMaterial;
-	/// Multiplies the emission of light materials (TileMaterialData::light).
-	float lightEmissionScale = 1.0f;
 	/// Gets the instance ids of the light materials created, so the tileset can rescale them later.
 	std::vector<uint64_t>* lightMaterials = nullptr;
+	/// The state of the lights now, for the materials created (the tileset updates the ones that are there).
+	const TileLightState* lightState = nullptr;
 	/// One mesh (and so one multimesh) per surface of an instanced prototype: Cesium3DTileset fades tiles through
 	/// material_override, the only override a multimesh has.
 	bool splitPrototypes = false;
 	/// The light sprites' shader (CesiumGDModelLoader::create_light_sprite_shader), held by the tileset.
 	Ref<Shader> lightSpriteShader;
+	/// The shader of the lamps that behave (CesiumGDModelLoader::create_light_lamp_shader), held by the tileset.
+	Ref<Shader> lightLampShader;
 };
 
 /// Geometry of one glTF mesh drawn with EXT_mesh_gpu_instancing, in the mesh's
@@ -178,6 +220,10 @@ struct TileBuildData {
 	PackedVector3Array collisionFaces;
 	/// Ray-query data of the tile mesh, when TileBuildOptions::rayData is set.
 	std::shared_ptr<const TileRayData> rayData;
+	/// The tile's features, or null when it has none.
+	std::shared_ptr<const TileFeatures> features;
+	/// What was left out when the tile was built (null = nothing).
+	std::shared_ptr<const HiddenFeatures> hidden;
 };
 
 struct TileBuildOptions {
@@ -196,17 +242,26 @@ struct TileBuildOptions {
 	/// Adds a light sprite surface per light material surface (glTF material extras.light): one quad per lamp
 	/// (connected triangles), drawn by a shader that keeps it a few pixels wide at any distance, with a glow.
 	bool lightSprites = false;
+	/// The features to leave out (null = none).
+	std::shared_ptr<const HiddenFeatures> hidden;
 };
 
 class CesiumGDModelLoader {
 public:
 	/// The shader of the light sprites (TileBuildOptions::lightSprites).
 	static Ref<Shader> create_light_sprite_shader();
+	/// The shader of the lamps whose look depends on the viewer or the time (TileMaterialData::behaves).
+	static Ref<Shader> create_light_lamp_shader();
+	/// Sets the energy, time and extinction of a light material (the lamps' or their sprites') to `state`.
+	static void update_light_material(Material* material, const TileLightState& state);
 
 	/// Worker thread: walks the glTF scene (node hierarchy, EXT_mesh_gpu_instancing,
 	/// RTC center, up axis) and bakes every primitive into tile-local float
 	/// vertices, in double precision. tileTransform is the 3D Tiles tile transform.
 	static std::unique_ptr<TileBuildData> build_tile_data(const CesiumGltf::Model& model, const glm::dmat4& tileTransform, const TileBuildOptions& options = {});
+
+	/// Whether two sets of hidden features differ for a tile with these features.
+	static bool hides_differently(const TileFeatures& features, const HiddenFeatures* a, const HiddenFeatures* b);
 
 	/// How the tile meshes cast shadows: off when every drawn surface opts out (TileMaterialData::castShadows). Meshes of
 	/// shadow-only surfaces have their own setting, see create_tile_meshes.
