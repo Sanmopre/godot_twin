@@ -130,6 +130,8 @@ var _batches := {}
 var _facades := {}
 # Rooms with a light: StandardMaterial3D instance id -> [material, share of lit windows from which on it is lit]
 var _rooms := {}
+# Lit signs and shop windows, with a light group and an emission of their own: instance id -> [material, its emission energy]
+var _signs := {}
 var _sprite_materials := {} # light group -> ShaderMaterial
 var _lamp_lit_materials := {} # instance id -> StandardMaterial3D (the lamp's light material)
 var _lights: Array[SpotLight3D] = []
@@ -547,7 +549,8 @@ func _add_facades(mi: MeshInstance3D) -> void:
 	if not is_instance_valid(mi) or mi.mesh == null:
 		return
 	for s in mi.mesh.get_surface_count():
-		var m := mi.get_active_material(s)
+		# Not the active material: while a tile fades in, that is a copy the fade throws away
+		var m := mi.mesh.surface_get_material(s)
 		if m == null or _facades.has(m.get_instance_id()) or not _is_window_material(m):
 			continue
 		var standard := m as StandardMaterial3D
@@ -581,6 +584,11 @@ func _add_rooms(node: GeometryInstance3D) -> void:
 			# The picture as it is: exporters write a weak factor, so that rooms do not glow by day in other viewers
 			(m as StandardMaterial3D).emission = Color.WHITE
 			_rooms[m.get_instance_id()] = [m, float(m.get_meta(&"lit_share"))]
+			_glowing_node(node)
+		elif m is StandardMaterial3D and (m as StandardMaterial3D).emission_enabled and m.has_meta(&"light_group") \
+				and not m.has_meta(&"emissive_strength") and not str(m.get_meta(&"surface_material", "")) in lamp_surfaces:
+			if not _signs.has(m.get_instance_id()):
+				_signs[m.get_instance_id()] = [m, (m as StandardMaterial3D).emission_energy_multiplier]
 			_glowing_node(node)
 
 
@@ -840,7 +848,7 @@ func _switch_glowing_nodes() -> void:
 
 
 func _glows(m: Material) -> bool:
-	return m != null and (_rooms.has(m.get_instance_id()) or _lamp_lit_materials.has(m.get_instance_id()))
+	return m != null and (_rooms.has(m.get_instance_id()) or _signs.has(m.get_instance_id()) or _lamp_lit_materials.has(m.get_instance_id()))
 
 
 func _dark_material(m: Material) -> Material:
@@ -946,6 +954,11 @@ func _process(_delta: float) -> void:
 			continue
 		room.emission_energy_multiplier = room_energy * room_light(_rooms[id][1], lit_fraction) \
 				* light_level(room.get_meta(&"light_group", WINDOWS))
+	for id in _signs.keys():
+		if is_instance_valid(_signs[id][0]):
+			(_signs[id][0] as StandardMaterial3D).emission_energy_multiplier = _signs[id][1] * light_level(_signs[id][0].get_meta(&"light_group"))
+		else:
+			_signs.erase(id)
 
 
 ## Average illuminance of the lit ground around the camera, from the lamps within a radius that grows with the
