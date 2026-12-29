@@ -75,6 +75,9 @@ Ref<Material> TileFader::faded(const Ref<Material>& material, int32_t step) {
 		m->set_distance_fade_min_distance(static_cast<float>(-s * RANGE));
 		m->set_distance_fade_max_distance(static_cast<float>((1.0 - s) * RANGE));
 		copy = m;
+		if (on_copy) {
+			on_copy(copy);
+		}
 	}
 	return copy;
 }

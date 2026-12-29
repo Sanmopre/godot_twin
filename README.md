@@ -79,6 +79,7 @@ godot --path .            # or open test_project/project.godot in the editor
 godot --headless --path . --script res://tests/smoke_local_tileset.gd
 godot --headless --path . --script res://tests/test_multiview.gd   # multi-view cameras
 godot --headless --path . --script res://tests/test_lod_fade.gd    # soft changes between levels of detail
+godot --path . --audio-driver Dummy --resolution 64x64 --script res://tests/test_bounced_light.gd    # bounced light (needs a window)
 godot --headless --path . --script res://tests/test_night_lamps.gd  # street lamps at night
 godot --path . res://scenes/multiview_demo.tscn                     # multi-view demo
 ```
@@ -277,7 +278,7 @@ At runtime the `Atmosphere` node:
 | | `adaptation` | 0.65 | 0 = fixed exposure (black nights), 1 = nights as bright as day |
 | | `min_brightness` | 0.03 | Lowest brightness of a white surface at night; 0 = physically dark |
 | | `adaptation_speed` | 1.5 | Eye adaptation speed (1/s); 0 = instant |
-| | `ambient_scale` | 1 | Sky light on surfaces; a little over 1 stands for the light that sunlit walls and paving throw into shaded streets |
+| | `ambient_scale` | 1 | Sky light on surfaces; a little over 1 stands for the light that sunlit walls and paving throw into shaded streets (leave it at 1 with **BouncedLight**) |
 | | `exposure_override` | 0 | If > 0, fixed exposure in display units per lux |
 | Display | `sun_disk_scale` | 0.02 | Brightness of the sun disk (1 = physical, blinding) |
 | | `star_brightness` | 1 | Star brightness multiplier |
@@ -293,8 +294,9 @@ The haze is part of the air (its LUTs are rebuilt when it changes): the sky, the
 
 The air itself (Rayleigh, Mie, ozone, ground albedo, thickness) is in the `AtmosphereParameters` resource.
 
-Two more nodes work with it:
+Three more nodes work with it:
 - **EyeAdaptation** (`atmosphere`, `camera`) brightens the image of one camera by up to `max_gain` when most of it is dark, by day only: the Atmosphere exposes for ground in the sun, which leaves a narrow street in the shade almost black. It uses the camera's automatic exposure, so what is rendered, and what the sensors read, stays the same.
+- **BouncedLight** (`atmosphere`, `georeference`, `tileset`, `camera`) adds the light that sunlit surfaces throw at each other, the share of the sky that each place sees, and windows that reflect the street. It is worked out around the camera while the scene runs (nothing baked), and works with the floating origin, which Godot's SDFGI does not. See the head of `atmosphere/bounced_light.gd` for how. Set `ambient_scale` to 1 with it. It changes the shader behind the tiles' `StandardMaterial3D`s, not the materials themselves. Forward+ only.
 - **NightLights** lights street lamps, painted windows and rooms. A room is a glTF material with an emissive picture and `extras.lit_share` (0..1): it is dark by day, and lit at night while at least that share of all windows is.
 
 From scripts:
