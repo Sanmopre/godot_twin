@@ -117,6 +117,8 @@ var _shadow_clamp := RID()
 var _shadow_failed := false
 var _shadow_frame := 0
 var _shadow_reading := false
+var _sun_share_known := false
+var _sun_here := -1.0 # the clouds' transmittance of the sunlight at the camera, as last read
 var _shadow_centre_ecef := PackedFloat64Array()  # where the shadow map's square is (ECEF), moved in whole texels
 
 
@@ -140,6 +142,9 @@ func _ready() -> void:
 func _exit_tree() -> void:
 	if _rd != null:
 		RenderingServer.call_on_render_thread(_free_shadow_resources)
+	if atmosphere != null:
+		atmosphere.cloud_sun_share = 1.0
+		atmosphere.cloud_sun_nearness = 0.0
 	if _effect != null:
 		_effect.active = false
 		if atmosphere != null and atmosphere.world_environment != null and atmosphere.world_environment.compositor != null:
@@ -232,7 +237,7 @@ static func _rd_texture(texture: Texture) -> RID:
 
 # --- Per frame --------------------------------------------------------------------------
 
-func _process(_delta: float) -> void:
+func _process(delta: float) -> void:
 	if _effect == null or not atmosphere.is_active():
 		return
 	var gpu := atmosphere.get_gpu_resources()
@@ -320,6 +325,7 @@ func _process(_delta: float) -> void:
 		_put(tail, at + 20, Vector3(fposmod(east_north.x + i * 52361.0, sx), fposmod(east_north.y + i * 18913.0, sx), sx), 0.0)
 	_effect.parameter_tail = tail
 	_update_shadows(tail, engine_to_ecef, volumes)
+	_update_sun_share(delta)
 	_effect.engine_to_ecef = engine_to_ecef
 	_effect.origin_ecef = origin
 	_effect.resolution_divider = resolution_divider
@@ -339,6 +345,7 @@ func _update_shadows(tail: PackedFloat32Array, engine_to_ecef: Basis, volumes: A
 	if shadow_strength <= 0.0 or volumes.is_empty() or sun.y < 0.02 or _shadow_failed:
 		ap.cloud_shadow_strength = 0.0
 		atmosphere.cloud_sun_transmittance = 1.0
+		_sun_here = 1.0
 		return
 	var lowest := INF
 	for l in volumes:
@@ -391,6 +398,19 @@ func _update_shadows(tail: PackedFloat32Array, engine_to_ecef: Basis, volumes: A
 	ap.cloud_shadow_frame = PackedFloat32Array([centre.x, centre.y, centre.z, shadow_extent,
 			1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0])
 	ap.cloud_shadow_strength = shadow_strength if _shadow_map.is_valid() else 0.0
+
+
+## Near the ground the sun light itself takes the shadow of the clouds over the camera (see Atmosphere.cloud_sun_share).
+func _update_sun_share(delta: float) -> void:
+	var near := 1.0
+	var cam := get_viewport().get_camera_3d()
+	if cam != null and &"terrain_height" in cam and &"height" in cam and not is_nan(cam.get(&"terrain_height")):
+		near = 1.0 - smoothstep(150.0, 600.0, float(cam.get(&"height")) - float(cam.get(&"terrain_height")))
+	var share := 1.0 - (1.0 - _sun_here) * shadow_strength * near if _sun_here >= 0.0 else 1.0
+	# The first reading at once, then softly
+	atmosphere.cloud_sun_share = share if not _sun_share_known else lerpf(atmosphere.cloud_sun_share, share, 1.0 - exp(-delta * 2.0))
+	atmosphere.cloud_sun_nearness = near
+	_sun_share_known = _sun_here >= 0.0
 
 
 func _render_shadow(params: PackedByteArray, noise: Array, size: int, read_uv: Vector2) -> void:
@@ -456,7 +476,17 @@ func _on_shadow_data(data: PackedByteArray, size: int, uv: Vector2) -> void:
 	_shadow_reading = false
 	if uv.x < 0.0 or uv.y < 0.0 or uv.x >= 1.0 or uv.y >= 1.0 or data.size() < size * size * 2:
 		atmosphere.cloud_sun_transmittance = 1.0
+		_sun_here = 1.0
 		return
+	# At the camera, between four texels like the shader
+	var at := uv * size - Vector2(0.5, 0.5)
+	var from := Vector2i(at.floor())
+	var here := 0.0
+	for i in 4:
+		var t := (from + Vector2i(i & 1, i >> 1)).clampi(0, size - 1)
+		var w := Vector2.ONE - (at - Vector2(from + Vector2i(i & 1, i >> 1))).abs()
+		here += data.decode_half((t.y * size + t.x) * 2) * w.x * w.y
+	_sun_here = clampf(here, 0.0, 1.0)
 	# Average over ~5 km around the camera's texel: the light of the scene, so the exposure does not pump with
 	# every cloud shadow the camera crosses
 	var cx := int(uv.x * size)
