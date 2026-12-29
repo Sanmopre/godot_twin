@@ -569,22 +569,6 @@ const MATERIAL_TAIL := """
 static func with_bounced_light(code: String, glass: bool) -> String:
 	if code.contains("bounced_light_probes") or code.contains("IRRADIANCE") or code.contains("unshaded"):
 		return ""
-	var start := code.find("void fragment()")
-	if start < 0:
-		return ""
-	var depth := 0
-	var end := -1
-	for i in range(code.find("{", start), code.length()):
-		var c := code.unicode_at(i)
-		if c == 123: # {
-			depth += 1
-		elif c == 125: # }
-			depth -= 1
-			if depth == 0:
-				end = i
-				break
-	if end < 0:
-		return ""
 	var bumped := ""
 	if code.contains("NORMAL_MAP ="):
 		bumped = """vec3 bl_map = vec3(NORMAL_MAP.xy * 2.0 - 1.0, 0.0);
@@ -593,4 +577,4 @@ static func with_bounced_light(code: String, glass: bool) -> String:
 		bl_n = normalize(TANGENT * bl_map.x + BINORMAL * bl_map.y + NORMAL * bl_map.z);"""
 	var tail := MATERIAL_TAIL.replace("BUMPED_NORMAL", bumped) \
 			.replace("SMOOTH_GLASS", "SPECULAR = max(SPECULAR, 0.9);" if glass else "")
-	return code.substr(0, start) + MATERIAL_HEAD + code.substr(start, end - start) + tail + code.substr(end)
+	return TileMaterials.insert(code, MATERIAL_HEAD, tail)

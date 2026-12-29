@@ -31,6 +31,20 @@ func _initialize() -> void:
 	if eye.metered_level(Vector4(0.04, 0.8, 0.1, 0.05)) < 0.7 or eye.metered_level(Vector4(0.4, 0.1, 0.1, 0.9)) < 0.35:
 		printerr("bright images are measured too dark")
 		ok = false
+	# A level given by another computer that shows the same scene is taken as it is, and gone with it
+	var camera := Camera3D.new()
+	eye.camera = camera
+	eye.fixed_level = 0.25
+	eye._process(0.016)
+	if not is_equal_approx(eye.get_level(), 0.25) or camera.attributes == null \
+			or not is_equal_approx(camera.attributes.auto_exposure_max_sensitivity, 200.0):
+		printerr("a given level is not used")
+		ok = false
+	eye.camera = null
+	if camera.attributes != null:
+		printerr("the camera keeps the exposure of an eye that left it")
+		ok = false
+	camera.free()
 	eye.free()
 	print("eye adaptation: ", "ok" if ok else "FAILED")
 	quit(0 if ok else 1)

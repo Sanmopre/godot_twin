@@ -30,6 +30,9 @@ extends Node
 ## Faster than this (m/s) the source jumped (placed, teleported): its track so far stays and fades, a new one starts.
 @export var jump_speed := 40.0
 
+## Seconds on a clock that several computers share (Ocean.shared_time); NAN: a clock of its own.
+var shared_time := NAN
+
 var georeference: CesiumGeoreference
 var material: ShaderMaterial
 
@@ -155,7 +158,15 @@ func sample_at_ecef(ecef: PackedFloat64Array) -> Vector2:
 func _process(delta: float) -> void:
 	if georeference == null or material == null:
 		return
-	_now += delta
+	if is_nan(shared_time):
+		_now += delta
+	else:
+		if absf(shared_time - _now) > 5.0: # onto the shared clock: the tracks so far keep their age
+			for id in _wakes:
+				var track: _Wake = _wakes[id]
+				for i in track.count():
+					track.time[i] += shared_time - _now
+		_now = shared_time
 	var to_ecef := georeference.get_tx_ecef_to_engine().basis.inverse()
 	var o := _origin()
 	for id in _wakes.keys():
