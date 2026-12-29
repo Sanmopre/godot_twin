@@ -435,6 +435,19 @@ TileMaterialData extract_material(const Model& model, const CesiumGltf::Material
 	result.rayOnly = rayOnlyIt != material.extras.end() && rayOnlyIt->second.isBool() && rayOnlyIt->second.getBool();
 	auto shadowIt = material.extras.find("cast_shadows");
 	result.castShadows = shadowIt != material.extras.end() && shadowIt->second.isBool() ? shadowIt->second.getBool() : !result.water;
+	auto standInIt = material.extras.find("shadow_stand_in");
+	if (standInIt != material.extras.end() && standInIt->second.isBool() && standInIt->second.getBool()) {
+		result.castShadows = false;
+	}
+	auto shadowOnlyIt = material.extras.find("shadow_only");
+	if (shadowOnlyIt != material.extras.end() && shadowOnlyIt->second.isBool() && shadowOnlyIt->second.getBool()) {
+		// Fully transparent in the file, so that other viewers show nothing. Here its picture cuts out the shadow
+		result.shadowOnly = true;
+		result.castShadows = true;
+		result.alphaMode = result.baseColorImage >= 0 ? 1 : 0;
+		result.alphaCutoff = 0.5f;
+		result.albedo.a = 1.0f;
+	}
 	auto lightIt = material.extras.find("light");
 	result.light = lightIt != material.extras.end() && lightIt->second.isBool() && lightIt->second.getBool();
 	auto litIt = material.extras.find("lit_share");
@@ -513,6 +526,8 @@ Ref<StandardMaterial3D> create_material(const TileMaterialData& data, bool useVe
 				// Leaves let part of the light through: a crown against the sun glows instead of turning black
 				material->set_feature(BaseMaterial3D::FEATURE_BACKLIGHT, true);
 				material->set_backlight(Color(0.30f, 0.36f, 0.14f));
+				// Their normals point out of the crown, not off the leaf: the usual shine would be a pale edge all over
+				material->set_specular(0.1f);
 			}
 			break;
 		case 2:
@@ -1092,14 +1107,17 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 
 	for (TileSurfaceData& surface : data->surfaces) {
 		surface.rayOnly = surface.materialIndex >= 0 && data->materials[surface.materialIndex].rayOnly;
+		surface.shadowOnly = surface.materialIndex >= 0 && data->materials[surface.materialIndex].shadowOnly;
 	}
 	add_missing_tangents(data->materials, data->surfaces);
 
 	if (options.lightSprites) {
 		add_light_sprites(data->materials, data->surfaces);
 	}
-	// The surfaces that are only for rays go last: a ray hit names the drawn surface by its number
-	std::stable_partition(data->surfaces.begin(), data->surfaces.end(), [](const TileSurfaceData& s) { return !s.rayOnly; });
+	// The surfaces that are only for shadows, then those only for rays go last: a ray hit names the drawn surface by its number
+	std::stable_sort(data->surfaces.begin(), data->surfaces.end(), [](const TileSurfaceData& a, const TileSurfaceData& b) {
+		return (a.rayOnly ? 2 : a.shadowOnly ? 1 : 0) < (b.rayOnly ? 2 : b.shadowOnly ? 1 : 0);
+	});
 
 	if (options.rayData) {
 		data->rayData = TileRayData::build(data->surfaces);
@@ -1108,14 +1126,14 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 	if (options.collisionFaces) {
 		int64_t count = 0;
 		for (const TileSurfaceData& surface : data->surfaces) {
-			if (surface.primitiveType == Mesh::PRIMITIVE_TRIANGLES && !surface.lightSprites) {
+			if (surface.primitiveType == Mesh::PRIMITIVE_TRIANGLES && !surface.lightSprites && !surface.shadowOnly) {
 				count += surface.indices.is_empty() ? surface.vertices.size() / 3 * 3 : surface.indices.size() / 3 * 3;
 			}
 		}
 		data->collisionFaces.resize(count);
 		Vector3* out = data->collisionFaces.ptrw();
 		for (const TileSurfaceData& surface : data->surfaces) {
-			if (surface.primitiveType != Mesh::PRIMITIVE_TRIANGLES || surface.lightSprites) {
+			if (surface.primitiveType != Mesh::PRIMITIVE_TRIANGLES || surface.lightSprites || surface.shadowOnly) {
 				continue;
 			}
 			const Vector3* v = surface.vertices.ptr();
@@ -1502,7 +1520,7 @@ Array surface_arrays(const TileSurfaceData& surface) {
 
 bool CesiumGDModelLoader::tile_mesh_casts_shadows(const TileBuildData& data) {
 	for (const TileSurfaceData& surface : data.surfaces) {
-		if (surface.rayOnly) {
+		if (surface.rayOnly || surface.shadowOnly) {
 			continue;
 		}
 		const int32_t m = surface.materialIndex;
@@ -1513,18 +1531,23 @@ bool CesiumGDModelLoader::tile_mesh_casts_shadows(const TileBuildData& data) {
 	return false;
 }
 
-std::vector<Ref<ArrayMesh>> CesiumGDModelLoader::create_tile_meshes(const TileBuildData& data, const TileMaterialOptions& options, TileResourceCache& cache, std::vector<std::string>& acquiredKeys) {
+std::vector<Ref<ArrayMesh>> CesiumGDModelLoader::create_tile_meshes(const TileBuildData& data, const TileMaterialOptions& options, TileResourceCache& cache, std::vector<std::string>& acquiredKeys, std::vector<bool>* shadowOnly) {
 	std::vector<Ref<ArrayMesh>> meshes;
 	SharedResources shared(data, options, cache, acquiredKeys);
 
 	Ref<ArrayMesh> mesh;
+	bool meshOfShadows = false;
 	for (const TileSurfaceData& surface : data.surfaces) {
 		if (surface.vertices.is_empty() || surface.indices.is_empty() || surface.rayOnly) {
 			continue;
 		}
-		if (mesh.is_null() || mesh->get_surface_count() >= MAX_SURFACES_PER_MESH) {
+		if (mesh.is_null() || mesh->get_surface_count() >= MAX_SURFACES_PER_MESH || surface.shadowOnly != meshOfShadows) {
 			mesh.instantiate();
 			meshes.push_back(mesh);
+			meshOfShadows = surface.shadowOnly;
+			if (shadowOnly != nullptr) {
+				shadowOnly->push_back(meshOfShadows);
+			}
 		}
 		mesh->add_surface_from_arrays(surface.primitiveType, surface_arrays(surface));
 		mesh->surface_set_material(mesh->get_surface_count() - 1, surface.lightSprites
@@ -1534,7 +1557,7 @@ std::vector<Ref<ArrayMesh>> CesiumGDModelLoader::create_tile_meshes(const TileBu
 	return meshes;
 }
 
-std::vector<Ref<MultiMesh>> CesiumGDModelLoader::create_instanced_multimeshes(const TileBuildData& data, const TileMaterialOptions& options, TileResourceCache& cache, std::vector<std::string>& acquiredKeys, std::vector<bool>* castShadows) {
+std::vector<Ref<MultiMesh>> CesiumGDModelLoader::create_instanced_multimeshes(const TileBuildData& data, const TileMaterialOptions& options, TileResourceCache& cache, std::vector<std::string>& acquiredKeys, std::vector<GeometryInstance3D::ShadowCastingSetting>* castShadows) {
 	std::vector<Ref<MultiMesh>> result;
 	if (data.cells.empty()) {
 		return result;
@@ -1545,7 +1568,7 @@ std::vector<Ref<MultiMesh>> CesiumGDModelLoader::create_instanced_multimeshes(co
 	// too, so the cached mesh never refers to a texture whose entry was dropped.
 	struct PrototypeMesh {
 		Ref<ArrayMesh> mesh;
-		bool casts = false;
+		GeometryInstance3D::ShadowCastingSetting casts = GeometryInstance3D::SHADOW_CASTING_SETTING_OFF;
 	};
 	std::vector<std::vector<PrototypeMesh>> prototypeMeshes(data.prototypes.size());
 	for (size_t p = 0; p < data.prototypes.size(); ++p) {
@@ -1571,10 +1594,12 @@ std::vector<Ref<MultiMesh>> CesiumGDModelLoader::create_instanced_multimeshes(co
 				key += "#" + std::to_string(first);
 			}
 			bool casts = false;
+			bool only = true; // (the materials of a stand-in are all shadow-only)
 			for (const TileSurfaceData* s : group) {
 				const TileSurfaceData& surface = *s;
 				const int32_t mi = surface.materialIndex;
 				casts = casts || mi < 0 || mi >= static_cast<int32_t>(data.materials.size()) || data.materials[mi].castShadows;
+				only = only && mi >= 0 && mi < static_cast<int32_t>(data.materials.size()) && data.materials[mi].shadowOnly;
 				Ref<Material> material = shared.material(surface.materialIndex, surface.hasColors, surface.hasNormals, surface.hasTangents, surface.primitiveType);
 				materials.push_back(material);
 				key += "|" + hex(static_cast<uint64_t>(material->get_instance_id()));
@@ -1590,7 +1615,9 @@ std::vector<Ref<MultiMesh>> CesiumGDModelLoader::create_instanced_multimeshes(co
 				cache.insert(key, mesh);
 			}
 			acquiredKeys.push_back(key);
-			prototypeMeshes[p].push_back({ mesh, casts });
+			prototypeMeshes[p].push_back({ mesh, only ? GeometryInstance3D::SHADOW_CASTING_SETTING_SHADOWS_ONLY
+									: casts	   ? GeometryInstance3D::SHADOW_CASTING_SETTING_ON
+											   : GeometryInstance3D::SHADOW_CASTING_SETTING_OFF });
 		}
 	}
 
