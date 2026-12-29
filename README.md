@@ -80,6 +80,7 @@ godot --headless --path . --script res://tests/smoke_local_tileset.gd
 godot --headless --path . --script res://tests/test_multiview.gd   # multi-view cameras
 godot --headless --path . --script res://tests/test_lod_fade.gd    # soft changes between levels of detail
 godot --headless --path . --script res://tests/test_night_lamps.gd  # street lamps at night
+godot --headless --path . --script res://tests/test_packed_pieces.gd  # pieces shared by tiles, in packed files
 godot --path . res://scenes/multiview_demo.tscn                     # multi-view demo
 ```
 
