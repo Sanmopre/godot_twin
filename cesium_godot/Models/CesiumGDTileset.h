@@ -21,6 +21,7 @@ using namespace godot;
 #include <future>
 #include <unordered_set>
 #include <memory>
+#include "Utils/TileLightState.h"
 #include "Utils/TileRayData.h"
 #include "Models/TileFader.h"
 
@@ -167,6 +168,19 @@ public:
 	/// their KHR_materials_emissive_strength. Applies to the lights loaded already too, e.g. for a night boost.
 	void set_light_emission_scale(double scale);
 	double get_light_emission_scale() const;
+	/// Brightness (0 = off, 1 = full) of the lights whose glTF extras.light_group is `group` or starts with "group/";
+	/// the longest group set decides. Applies to the lights loaded already and to those of tiles still to come.
+	void set_light_group_level(const String& group, double level);
+	double get_light_group_level(const String& group) const;
+	/// Forgets the levels set: everything on.
+	void clear_light_group_levels();
+	/// The levels set: group -> level.
+	Dictionary get_light_group_levels() const;
+	/// The groups of the lights loaded now, sorted.
+	PackedStringArray get_light_groups() const;
+	/// 0 by day .. 1 at night, for the lights with extras.light_hours; the time (s) of the flashing ones; and the
+	/// extinction (1/m) of the air between the lights and the camera. NightLights sets them every frame.
+	void update_lights(double night, double flash_time, double extinction);
 	/// Draws each lamp of a light material also as a sprite at least a few pixels wide (tiles loaded after a change).
 	void set_light_sprites(bool enabled);
 	bool get_light_sprites() const;
@@ -179,6 +193,9 @@ public:
 	std::vector<uint64_t>& light_materials() { return m_lightMaterials; }
 	/// The light sprites' shader, created on first use (main thread).
 	Ref<Shader> light_sprite_shader();
+	/// The shader of the lamps that depend on the viewer or the time, created on first use (main thread).
+	Ref<Shader> light_lamp_shader();
+	const TileLightState& light_state() const { return m_lightState; }
 
 	void set_show_hierarchy(bool show);
 
@@ -296,7 +313,7 @@ private:
 	std::atomic<double> m_instancingCellSize{ 0.0 };
 
 	Ref<Material> m_waterMaterial;
-	double m_lightEmissionScale = 1.0;
+	TileLightState m_lightState;
 	bool m_lightSprites = true;
 	double m_lodFadeSeconds = 0.0;
 	TileFader m_fader;
@@ -304,6 +321,9 @@ private:
 	void fade_changes(const std::unordered_set<const Cesium3DTilesSelection::Tile*>& before, const std::vector<const Cesium3DTilesSelection::Tile*>& gone);
 	static Cesium3DTile* node_of(const Cesium3DTilesSelection::Tile& tile);
 	Ref<Shader> m_lightSpriteShader;
+	Ref<Shader> m_lightLampShader;
+	/// Brings the loaded light materials up to m_lightState; `flashingOnly`: only the time of the flashing ones changed.
+	void refresh_lights(bool flashingOnly = false);
 	std::vector<uint64_t> m_lightMaterials;
 
 	String m_url{};

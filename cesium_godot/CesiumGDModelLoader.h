@@ -22,6 +22,7 @@ class MeshInstance3D;
 
 //Do not trust the compiler to delete this, we'll need it if REAL_T is double
 #include "Utils/CesiumMathUtils.h"
+#include "Utils/TileLightState.h"
 #include "Utils/TileRayData.h"
 #include "Utils/TileResourceCache.h"
 #include <memory>
@@ -86,6 +87,9 @@ struct TileSurfaceData {
 	bool rayUv = false;
 	/// TileMaterialData::surfaceMaterial of its material.
 	std::string surfaceMaterial;
+	/// Light materials that behave (TileMaterialData::behaves) and light sprites: the up direction (away from the Earth)
+	/// at each vertex, 3 floats. Goes to CUSTOM0.
+	PackedFloat32Array ups;
 	/// glTF material extras.shadow_only: drawn into the shadow maps and nowhere else, and no part of the ray and collision
 	/// data. It stands in for surfaces with extras.shadow_stand_in, which then cast no shadow of their own.
 	bool shadowOnly = false;
@@ -121,6 +125,23 @@ struct TileMaterialData {
 	/// glTF material extras.light == true: a light fixture (e.g. airport lights), whose emission the tileset
 	/// also scales by its light_emission_scale.
 	bool light = false;
+	/// glTF material extras.light_group: a path of names, e.g. "airport/SVQ/09-27/papi". The tileset switches lights by
+	/// the start of the path (Cesium3DTileset::set_light_group_level). Kept as meta "light_group", on any material.
+	std::string lightGroup;
+	/// extras.light_beam [horizontal, vertical]: half angles (degrees) at which the light has fallen to half. The lamp is
+	/// then a flat lens that shines along its normal. 0: it shines to all sides.
+	Vector2 lightBeam;
+	/// extras.light_below [r, g, b] (linear): the colour seen from below the beam's axis (a PAPI unit's red).
+	bool lightTwoColours = false;
+	Color lightBelow = Color(0, 0, 0, 1); // sRGB, like emissive
+	/// extras.light_flash [period, on, phase] (s): the lamp is lit while (time - phase) mod period < on. x = 0: steady.
+	Vector3 lightFlash;
+	/// extras.light_intensity: its light compared with an ordinary runway lamp (1): how far its sprite is seen.
+	float lightIntensity = 1.0f;
+	/// extras.light_hours: 0 always, 1 "night", 2 "day".
+	int32_t lightHours = 0;
+	/// Whether its look depends on the viewer or the time: drawn by the lamp shader instead of a StandardMaterial3D.
+	bool behaves() const { return light && (lightBeam.x > 0.0f || lightTwoColours || lightFlash.x > 0.0f); }
 	/// glTF material extras.lit_share (0..1): a window with somebody at home, whose emission (its lit room) shows at
 	/// night while more than this share of the windows is lit. Kept as meta "lit_share"; dark until NightLights lights it.
 	/// Below 0: not a window of that kind.
@@ -140,15 +161,17 @@ struct TileMaterialOptions {
 	bool ignoreUnlit = false;
 	/// Replaces every surface whose glTF material has extras.water == true (null = keep the glTF material).
 	Ref<Material> waterMaterial;
-	/// Multiplies the emission of light materials (TileMaterialData::light).
-	float lightEmissionScale = 1.0f;
 	/// Gets the instance ids of the light materials created, so the tileset can rescale them later.
 	std::vector<uint64_t>* lightMaterials = nullptr;
+	/// The state of the lights now, for the materials created (the tileset updates the ones that are there).
+	const TileLightState* lightState = nullptr;
 	/// One mesh (and so one multimesh) per surface of an instanced prototype: Cesium3DTileset fades tiles through
 	/// material_override, the only override a multimesh has.
 	bool splitPrototypes = false;
 	/// The light sprites' shader (CesiumGDModelLoader::create_light_sprite_shader), held by the tileset.
 	Ref<Shader> lightSpriteShader;
+	/// The shader of the lamps that behave (CesiumGDModelLoader::create_light_lamp_shader), held by the tileset.
+	Ref<Shader> lightLampShader;
 };
 
 /// Geometry of one glTF mesh drawn with EXT_mesh_gpu_instancing, in the mesh's
@@ -227,6 +250,10 @@ class CesiumGDModelLoader {
 public:
 	/// The shader of the light sprites (TileBuildOptions::lightSprites).
 	static Ref<Shader> create_light_sprite_shader();
+	/// The shader of the lamps whose look depends on the viewer or the time (TileMaterialData::behaves).
+	static Ref<Shader> create_light_lamp_shader();
+	/// Sets the energy, time and extinction of a light material (the lamps' or their sprites') to `state`.
+	static void update_light_material(Material* material, const TileLightState& state);
 
 	/// Worker thread: walks the glTF scene (node hierarchy, EXT_mesh_gpu_instancing,
 	/// RTC center, up axis) and bakes every primitive into tile-local float

@@ -4,6 +4,8 @@ shader_type spatial;
 // by a hash of its cell, its wall and its building (vertex colour), lit_fraction of them. Haze and fog in front dim it.
 render_mode unshaded, blend_add, depth_draw_never, cull_back, shadows_disabled, fog_disabled, skip_vertex_transform;
 
+#include "night_light_areas.gdshaderinc"
+
 uniform sampler2D glass_mask : filter_linear_mipmap, repeat_enable;
 uniform vec2 uv_scale = vec2(1.0);
 uniform vec2 uv_offset = vec2(0.0);
@@ -19,6 +21,7 @@ uniform float glass_fraction = 0.2;
 // Per triangle, not interpolated: the vertex colour varies across a wall (baked shading), and an interpolated seed
 // would pick lit or dark per pixel (speckle, flicker)
 varying flat vec3 v_seed;
+varying flat float v_level; // of the areas the host switches
 varying float v_dist;
 
 float hash(vec3 p) {
@@ -30,6 +33,7 @@ float hash(vec3 p) {
 void vertex() {
 	// Building (vertex colour tint) and wall (normal) of this fragment
 	v_seed = floor(COLOR.rgb * 16.0) + round(NORMAL * 2.0) * 17.0;
+	v_level = light_area_level((MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz);
 	vec3 view = (MODELVIEW_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	v_dist = length(view);
 	// A little towards the camera (0.1 %, at least 15 cm): this pass's depth is not bit-identical to the facade's,
@@ -54,5 +58,5 @@ void fragment() {
 	// Windows smaller than a few pixels: their average (else each pixel picks a lit or dark window, and flickers)
 	vec3 far = color * 0.72 * glass_fraction * lit_fraction;
 	float w = smoothstep(3.5, 5.0, lod);
-	ALBEDO = mix(near, far, w) * energy * exp(-extinction * v_dist);
+	ALBEDO = mix(near, far, w) * energy * v_level * exp(-extinction * v_dist);
 }

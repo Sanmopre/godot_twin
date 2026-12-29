@@ -149,10 +149,11 @@ Cesium3DTile* GodotPrepareRenderResources::create_node(TileBuildData& tileData, 
 	TileMaterialOptions materialOptions;
 	materialOptions.ignoreUnlit = this->m_tileset->get_ignore_khr_materials_unlit();
 	materialOptions.waterMaterial = this->m_tileset->get_water_material();
-	materialOptions.lightEmissionScale = static_cast<float>(this->m_tileset->get_light_emission_scale());
+	materialOptions.lightState = &this->m_tileset->light_state();
 	materialOptions.lightMaterials = &this->m_tileset->light_materials();
 	materialOptions.splitPrototypes = this->m_tileset->get_lod_fade_seconds() > 0.0;
 	materialOptions.lightSpriteShader = this->m_tileset->light_sprite_shader();
+	materialOptions.lightLampShader = this->m_tileset->light_lamp_shader();
 	auto t = std::chrono::steady_clock::now();
 	std::vector<bool> shadowOnly;
 	std::vector<Ref<ArrayMesh>> meshes = CesiumGDModelLoader::create_tile_meshes(*data, materialOptions, this->m_cache, keys, &shadowOnly);

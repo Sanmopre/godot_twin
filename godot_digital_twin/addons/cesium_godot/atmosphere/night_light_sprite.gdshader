@@ -7,6 +7,8 @@ shader_type spatial;
 // in front of a cloud behind it, and shows that cloud through it by 1 - alpha (else it paints the cloud over it).
 render_mode unshaded, blend_add, depth_draw_always, cull_disabled, shadows_disabled, fog_disabled, skip_vertex_transform;
 
+#include "night_light_areas.gdshaderinc"
+
 uniform vec3 color = vec3(1.0, 0.78, 0.52);
 // Display value at the core of a sprite of `size`
 uniform float energy = 0.0;
@@ -26,7 +28,8 @@ void vertex() {
 	float px = min_pixels * metres_per_pixel;
 	float s = sqrt(size * size + px * px);
 	float dim = (size * size) / (s * s);
-	v_scale = energy * dim * (1.0 - smoothstep(fade.x, fade.y, dist)) * exp(-extinction * dist);
+	v_scale = energy * dim * (1.0 - smoothstep(fade.x, fade.y, dist)) * exp(-extinction * dist)
+			* light_area_level(MODEL_MATRIX[3].xyz);
 	// A little towards the camera, so the lamp's own head does not cut it (never past the camera's near side)
 	vec3 towards = -normalize(centre) * min(0.6, dist * 0.3);
 	VERTEX = centre + towards + vec3(VERTEX.xy * s, 0.0);

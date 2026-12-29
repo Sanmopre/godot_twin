@@ -18,6 +18,12 @@ extends Node
 ##   the share of all windows from which on it is lit (meta lit_share): each kind of room is on or off as a whole.
 ## - The city's glow: the lamps around the camera light the fog and the clouds from below
 ##   (Atmosphere.ground_glow_luminance) and count in the exposure (Atmosphere.artificial_illuminance_lux).
+## - The tileset's own lights (airports, warning lights of tall structures): NightLights tells the tileset the time of
+##   day, the time of the flashes and the haze (Cesium3DTileset.update_lights).
+##
+## The host switches lights by group (set_light_group: a path such as "airport/SVQ/09-27/papi" or the start of one; the
+## street lamps and windows without a group of their own are "city/street_lamps" and "city/windows") and the city's lights by
+## area (set_light_area: a circle on the ground).
 ##
 ## Everything is in physical units times the Atmosphere's exposure (cd/m2 for surfaces, cd for lamps), so lamps and
 ## windows are invisible by day and keep their brightness relative to the moonlit scene at night. Lamps switch on
@@ -105,19 +111,29 @@ const WINDOW_SHADER := preload("night_windows.gdshader")
 ## street under the nearest lamps is lit by real lights, the rest of the scene only by the moon and the sky).
 @export_range(0.0, 1.0) var exposure_weight := 0.1
 
+## Groups of the city lights whose tiles name none.
+const STREET_LAMPS := "city/street_lamps"
+const WINDOWS := "city/windows"
+const MAX_AREAS := 16 # night_light_areas.gdshaderinc
+
+## Time of the flashing lights (s); NAN: UTC of this computer, so that images side by side flash together.
+var flash_time := NAN
+
 ## Lamps known (in loaded tiles), real lights placed, lit windows' share now: for tests and the debug panel.
 var lamp_count := 0
 var lights_placed := 0
 var lit_fraction := 0.0
 var night := 0.0
 
-# Lamp batches: MultiMeshInstance3D instance id -> {node, positions (local, the lights), sprite}
+# Lamp batches: MultiMeshInstance3D instance id -> {node, positions (local), lights (local), group}
 var _batches := {}
 # Facade materials with windows: StandardMaterial3D instance id -> [material, window ShaderMaterial]
 var _facades := {}
 # Rooms with a light: StandardMaterial3D instance id -> [material, share of lit windows from which on it is lit]
 var _rooms := {}
-var _sprite_material: ShaderMaterial
+# Lit signs and shop windows, with a light group and an emission of their own: instance id -> [material, its emission energy]
+var _signs := {}
+var _sprite_materials := {} # light group -> ShaderMaterial
 var _lamp_lit_materials := {} # instance id -> StandardMaterial3D (the lamp's light material)
 var _lights: Array[SpotLight3D] = []
 # Lights of the lanterns, children of their mesh: they move, hide and go with their tile
@@ -134,8 +150,6 @@ func _ready() -> void:
 		atmosphere = get_tree().get_first_node_in_group(&"atmosphere") as Atmosphere
 	if clock == null:
 		clock = get_tree().get_first_node_in_group(&"celestial_clock") as CelestialClock
-	_sprite_material = ShaderMaterial.new()
-	_sprite_material.shader = SPRITE_SHADER
 	_light_root = Node3D.new()
 	_light_root.name = "LampLights"
 	_light_root.top_level = true
@@ -241,12 +255,15 @@ func _add_lamp_batch(mmi: MultiMeshInstance3D) -> void:
 	var mm := mmi.multimesh
 	if mm == null or mm.mesh == null or mm.instance_count == 0:
 		return
-	var model := _lamp_model(mm.mesh)
+	var model := _lamp_model(_own_mesh(mmi))
 	if model.is_empty():
 		return
 	var lamp_height: float = model[0]
+	var group := STREET_LAMPS
 	if model[1] is StandardMaterial3D:
 		_lamp_lit_materials[model[1].get_instance_id()] = model[1]
+		group = str(model[1].get_meta(&"light_group", group))
+		_glowing_node(mmi)
 	var positions := PackedVector3Array()
 	positions.resize(mm.instance_count)
 	var lights: Array[Transform3D] = []
@@ -270,12 +287,24 @@ func _add_lamp_batch(mmi: MultiMeshInstance3D) -> void:
 		smm.set_instance_transform(i, Transform3D(Basis.IDENTITY, positions[i]))
 	smm.custom_aabb = mm.get_aabb().grow(sprite_size * 50.0)
 	sprites.multimesh = smm
-	sprites.material_override = _sprite_material
+	sprites.material_override = _sprite_material(group)
 	sprites.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	var old := mmi.get_node_or_null(^"LampSprites")
+	if old != null: # of the last time the tile was in the tree
+		mmi.remove_child(old)
+		old.queue_free()
 	mmi.add_child(sprites)
-	_batches[mmi.get_instance_id()] = {"node": mmi, "positions": positions, "lights": lights}
+	_batches[mmi.get_instance_id()] = {"node": mmi, "positions": positions, "lights": lights, "group": group}
 	lamp_count += mm.instance_count
 	mmi.tree_exiting.connect(_remove_lamp_batch.bind(mmi.get_instance_id()), CONNECT_ONE_SHOT)
+
+
+func _sprite_material(group: String) -> ShaderMaterial:
+	if not _sprite_materials.has(group):
+		var m := ShaderMaterial.new()
+		m.shader = SPRITE_SHADER
+		_sprite_materials[group] = m
+	return _sprite_materials[group]
 
 
 func _remove_lamp_batch(id: int) -> void:
@@ -285,7 +314,8 @@ func _remove_lamp_batch(id: int) -> void:
 		_batches.erase(id)
 
 
-## The lamps' world positions within `radius` of `point`, nearest first (at most `limit`).
+## The lamps lit within `radius` of `point`, nearest first (at most `limit`): [squared distance, world position, node,
+## local transform of the light, brightness 0..1].
 func _lamps_near(point: Vector3, radius: float, limit: int) -> Array:
 	var found := []
 	var r2 := radius * radius
@@ -294,6 +324,9 @@ func _lamps_near(point: Vector3, radius: float, limit: int) -> Array:
 		var node: MultiMeshInstance3D = b.node
 		# Tiles going out of view leave the tree without being freed
 		if not is_instance_valid(node) or not node.is_inside_tree() or not node.is_visible_in_tree():
+			continue
+		var group_level := light_level(b.group)
+		if group_level <= 0.0:
 			continue
 		var xf := node.global_transform
 		var box := xf * node.multimesh.get_aabb()
@@ -304,7 +337,9 @@ func _lamps_near(point: Vector3, radius: float, limit: int) -> Array:
 			var p := xf * positions[i]
 			var d2 := p.distance_squared_to(point)
 			if d2 < r2:
-				found.append([d2, p, node, b.lights[i]])
+				var level := group_level * area_level(p)
+				if level > 0.0:
+					found.append([d2, p, node, b.lights[i], level])
 	found.sort_custom(func(a, b): return a[0] < b[0])
 	if found.size() > limit:
 		found.resize(limit)
@@ -339,7 +374,11 @@ func _update_lights(camera: Vector3, exposure: float) -> void:
 		if not taken.has(key) and not free_lights.is_empty():
 			var j: int = free_lights.pop_front()
 			taken[key] = j
-			_light_lamps[j] = [near[i][2], near[i][3], key]
+			_light_lamps[j] = [near[i][2], near[i][3], key, 1.0]
+	for i in near.size():
+		var key := _lamp_key(near[i][2], near[i][3])
+		if taken.has(key):
+			_light_lamps[taken[key]][3] = near[i][4]
 	for j in free_lights:
 		_light_lamps[j] = []
 	_place_lights()
@@ -351,7 +390,7 @@ func _update_lights(camera: Vector3, exposure: float) -> void:
 		light.spot_angle_attenuation = 0.6
 		light.light_color = lamp_color
 		# Energy: the illuminance at 1 m in display units
-		light.light_energy = _lamp_light_energy(exposure)
+		light.light_energy = _lamp_light_energy(exposure) * _light_lamp_level(j)
 
 
 ## Light energy (display units at 1 m) of a lamp's light: lamp_intensity, pre-exposed, at most
@@ -360,8 +399,12 @@ func _lamp_light_energy(exposure: float) -> float:
 	return minf(lamp_intensity * exposure, lamp_pool_max_display * 16.0) * night
 
 
-# Lamp of each light: [MultiMeshInstance3D, local Transform3D, key] or [] (unused)
+# Lamp of each light: [MultiMeshInstance3D, local Transform3D, key, brightness 0..1] or [] (unused)
 var _light_lamps: Array = []
+
+
+func _light_lamp_level(j: int) -> float:
+	return _light_lamps[j][3] if j < _light_lamps.size() and not _light_lamps[j].is_empty() else 0.0
 
 
 static func _lamp_key(node: Node, local: Transform3D) -> String:
@@ -384,7 +427,7 @@ func _place_lights() -> void:
 
 # --- Lanterns -----------------------------------------------------------------------------
 
-# Lanterns of the meshes already looked at: Mesh instance id -> [centre (local), whether it is a panel] of each
+# Lanterns of the meshes already looked at: Mesh instance id -> [centre (local), whether it is a panel, light group] of each
 var _lantern_meshes := {}
 
 
@@ -392,7 +435,7 @@ func _add_lanterns(node: GeometryInstance3D) -> void:
 	if not is_instance_valid(node) or not node.is_inside_tree() or node.has_node(^"Lantern"):
 		return
 	var instances := (node as MultiMeshInstance3D).multimesh if node is MultiMeshInstance3D else null
-	var mesh: Mesh = instances.mesh if instances != null else (node as MeshInstance3D).mesh if node is MeshInstance3D else null
+	var mesh := _own_mesh(node)
 	if mesh == null:
 		return
 	if instances != null and instances.instance_count == 0:
@@ -400,20 +443,23 @@ func _add_lanterns(node: GeometryInstance3D) -> void:
 	# The mesh of a tile may be stored in Earth-centred axes: which way is up in it
 	var first := instances.get_instance_transform(0).basis if instances != null else Basis.IDENTITY
 	var up := ((node.global_basis * first).inverse() * Vector3.UP).normalized()
-	for lantern in _mesh_lanterns(mesh, instances != null, up):
+	var lanterns := _mesh_lanterns(mesh, instances != null, up)
+	if not lanterns.is_empty():
+		_glowing_node(node)
+	for lantern in lanterns:
 		if instances == null:
-			_add_lantern(node, Transform3D(_looking_down(up), lantern[0]), lantern[1])
+			_add_lantern(node, Transform3D(_looking_down(up), lantern[0]), lantern[1], lantern[2])
 		else:
 			for i in instances.instance_count:
 				var at := instances.get_instance_transform(i)
-				_add_lantern(node, Transform3D((at.basis * _looking_down(up)).orthonormalized(), at * lantern[0]), lantern[1])
+				_add_lantern(node, Transform3D((at.basis * _looking_down(up)).orthonormalized(), at * lantern[0]), lantern[1], lantern[2])
 
 
 static func _looking_down(up: Vector3) -> Basis:
 	return Basis.looking_at(-up, Vector3.RIGHT if absf(up.x) < 0.9 else Vector3.BACK)
 
 
-func _add_lantern(node: Node3D, at: Transform3D, panel: bool) -> void:
+func _add_lantern(node: Node3D, at: Transform3D, panel: bool, group: String) -> void:
 	var light: Light3D
 	if panel:
 		var spot := SpotLight3D.new()
@@ -430,6 +476,7 @@ func _add_lantern(node: Node3D, at: Transform3D, panel: bool) -> void:
 		omni.omni_attenuation = 1.0
 		light = omni
 	light.name = "Lantern"
+	light.set_meta(&"light_group", group)
 	light.transform = at
 	light.light_color = lamp_color
 	light.light_specular = 0.3
@@ -463,7 +510,7 @@ func _mesh_lanterns(mesh: Mesh, instanced: bool, up: Vector3) -> Array:
 		for box in _pieces(points, arrays[Mesh.ARRAY_INDEX]):
 			if maxf(box.size.x, box.size.z) >= min_lantern_width:
 				var panel := box.size.y < 0.1 and Vector2(box.size.x, box.size.z).length() >= min_panel_width
-				result.append([upright.inverse() * box.get_center(), panel])
+				result.append([upright.inverse() * box.get_center(), panel, str(m.get_meta(&"light_group", STREET_LAMPS))])
 	_lantern_meshes[id] = result
 	return result
 
@@ -494,8 +541,11 @@ func _update_lanterns(exposure: float) -> void:
 		if not is_instance_valid(light):
 			_lanterns.remove_at(i)
 			continue
-		light.visible = energy > 0.0
-		light.light_energy = panel_energy if light is SpotLight3D else energy
+		var level := light_level(light.get_meta(&"light_group", STREET_LAMPS)) if energy > 0.0 else 0.0
+		if level > 0.0 and not _areas_now.is_empty() and light.is_inside_tree():
+			level *= area_level(light.global_position)
+		light.visible = level > 0.0
+		light.light_energy = (panel_energy if light is SpotLight3D else energy) * level
 
 
 # --- Windows ------------------------------------------------------------------------------
@@ -512,7 +562,8 @@ func _add_facades(mi: MeshInstance3D) -> void:
 	if not is_instance_valid(mi) or mi.mesh == null:
 		return
 	for s in mi.mesh.get_surface_count():
-		var m := mi.get_active_material(s)
+		# Not the active material: while a tile fades in, that is a copy the fade throws away
+		var m := mi.mesh.surface_get_material(s)
 		if m == null or _facades.has(m.get_instance_id()) or not _is_window_material(m):
 			continue
 		var standard := m as StandardMaterial3D
@@ -537,11 +588,7 @@ func _add_facades(mi: MeshInstance3D) -> void:
 func _add_rooms(node: GeometryInstance3D) -> void:
 	if not is_instance_valid(node):
 		return
-	var mesh: Mesh = null
-	if node is MultiMeshInstance3D:
-		mesh = (node as MultiMeshInstance3D).multimesh.mesh if (node as MultiMeshInstance3D).multimesh != null else null
-	elif node is MeshInstance3D:
-		mesh = (node as MeshInstance3D).mesh
+	var mesh := _own_mesh(node)
 	if mesh == null:
 		return
 	for s in mesh.get_surface_count():
@@ -550,6 +597,12 @@ func _add_rooms(node: GeometryInstance3D) -> void:
 			# The picture as it is: exporters write a weak factor, so that rooms do not glow by day in other viewers
 			(m as StandardMaterial3D).emission = Color.WHITE
 			_rooms[m.get_instance_id()] = [m, float(m.get_meta(&"lit_share"))]
+			_glowing_node(node)
+		elif m is StandardMaterial3D and (m as StandardMaterial3D).emission_enabled and m.has_meta(&"light_group") \
+				and not m.has_meta(&"emissive_strength") and not str(m.get_meta(&"surface_material", "")) in lamp_surfaces:
+			if not _signs.has(m.get_instance_id()):
+				_signs[m.get_instance_id()] = [m, (m as StandardMaterial3D).emission_energy_multiplier]
+			_glowing_node(node)
 
 
 ## How much a room is lit (0..1) when `share` of all windows are: it switches on around its own lit_share.
@@ -629,13 +682,215 @@ func window_share() -> float:
 	return lerpf(window_lit_by_hour[i], window_lit_by_hour[(i + 1) % n], x - floor(x))
 
 
+# --- Switching ----------------------------------------------------------------------------
+
+# Areas by name: {latitude, longitude, radius, level}, in the order they were set
+var _areas := {}
+# The same in the world of this frame (the floating origin moves it): [centre, radius, up, level]
+var _areas_now := []
+# Levels of the groups asked for in this frame
+var _levels := {}
+# Meshes with a material that glows (lamp heads, rooms): node instance id -> node
+var _glowing := {}
+var _dark_materials := {} # Material -> its dark copy
+var _dark_meshes := {} # Mesh -> its copy with the dark materials
+var _nodes_dark := false
+
+
+## Brightness (0 off .. 1) of a group of lights and all under it: a path such as "airport/SVQ/09-27/papi", "obstruction",
+## "district/madrid_latina", "city/street_lamps" or "city/windows". A longer path wins over a shorter one.
+func set_light_group(group: String, level: float) -> void:
+	if tileset != null and tileset.has_method(&"set_light_group_level"):
+		tileset.set_light_group_level(group, level)
+	_levels.clear()
+
+
+## All groups at full brightness again.
+func clear_light_groups() -> void:
+	if tileset != null and tileset.has_method(&"clear_light_group_levels"):
+		tileset.clear_light_group_levels()
+	_levels.clear()
+
+
+## The brightness of a group now.
+func light_level(group: String) -> float:
+	if not _levels.has(group):
+		_levels[group] = tileset.get_light_group_level(group) if tileset != null and tileset.has_method(&"get_light_group_level") else 1.0
+	return _levels[group]
+
+
+## The groups of the loaded tiles, sorted.
+func light_groups() -> PackedStringArray:
+	var found := {}
+	if tileset != null and tileset.has_method(&"get_light_groups"):
+		for group in tileset.get_light_groups():
+			found[group] = true
+	for id in _batches:
+		found[_batches[id].group] = true
+	for light in _lanterns:
+		if is_instance_valid(light):
+			found[light.get_meta(&"light_group")] = true
+	for id in _rooms:
+		if is_instance_valid(_rooms[id][0]):
+			found[_rooms[id][0].get_meta(&"light_group", WINDOWS)] = true
+	if not _facades.is_empty():
+		found[WINDOWS] = true
+	var out := PackedStringArray(found.keys())
+	out.sort()
+	return out
+
+
+## Brightness (0 off .. 1) of the street lamps, lanterns, windows and rooms in a circle on the ground (radius in m): a
+## district without power, for example. An area set later wins where two overlap. False when there are MAX_AREAS already.
+func set_light_area(area: String, latitude: float, longitude: float, radius: float, level: float) -> bool:
+	if not _areas.has(area) and _areas.size() >= MAX_AREAS:
+		return false
+	_areas.erase(area) # to the end of the order
+	_areas[area] = {"latitude": latitude, "longitude": longitude, "radius": maxf(radius, 0.0), "level": clampf(level, 0.0, 1.0)}
+	_next_update = 0.0
+	return true
+
+
+## False when there is no such area.
+func clear_light_area(area: String) -> bool:
+	_next_update = 0.0
+	return _areas.erase(area)
+
+
+func clear_light_areas() -> void:
+	_areas.clear()
+	_next_update = 0.0
+
+
+## The areas set: name -> {latitude, longitude, radius, level}.
+func light_areas() -> Dictionary:
+	return _areas.duplicate(true)
+
+
+## The brightness the areas leave at a place of the world.
+func area_level(world: Vector3) -> float:
+	for i in range(_areas_now.size() - 1, -1, -1):
+		var area: Array = _areas_now[i]
+		var d: Vector3 = world - area[0]
+		d -= area[2] * d.dot(area[2])
+		if d.length_squared() <= area[1] * area[1]:
+			return area[3]
+	return 1.0
+
+
+func _place_areas() -> void:
+	_areas_now.clear()
+	var georeference: CesiumGeoreference = atmosphere.celestial_lights.georeference
+	if georeference == null or _areas.is_empty():
+		return
+	var to_engine := georeference.get_tx_ecef_to_engine().basis
+	for area in _areas.values():
+		var ecef := GeoViewCamera.lla_to_ecef(area.latitude, area.longitude, 0.0)
+		var lat := deg_to_rad(area.latitude)
+		var lon := deg_to_rad(area.longitude)
+		_areas_now.append([to_engine * Vector3(ecef[0] - georeference.get_ecef_x(), ecef[1] - georeference.get_ecef_y(),
+				ecef[2] - georeference.get_ecef_z()), area.radius,
+				(to_engine * Vector3(cos(lat) * cos(lon), cos(lat) * sin(lon), sin(lat))).normalized(), area.level])
+
+
+func _set_areas(m: ShaderMaterial) -> void:
+	m.set_shader_parameter(&"light_area_count", _areas_now.size())
+	if _areas_now.is_empty():
+		return
+	var places := PackedVector4Array()
+	var levels := PackedVector4Array()
+	for area in _areas_now:
+		places.append(Vector4(area[0].x, area[0].y, area[0].z, area[1]))
+		levels.append(Vector4(area[2].x, area[2].y, area[2].z, area[3]))
+	places.resize(MAX_AREAS)
+	levels.resize(MAX_AREAS)
+	m.set_shader_parameter(&"light_areas", places)
+	m.set_shader_parameter(&"light_area_levels", levels)
+
+
+func _glowing_node(node: GeometryInstance3D) -> void:
+	_glowing[node.get_instance_id()] = node
+
+
+## The mesh of a node as its tile has it, also while an area has put a dark copy in its place.
+static func _own_mesh(node: Node) -> Mesh:
+	if node.has_meta(&"lit_mesh"):
+		return node.get_meta(&"lit_mesh")
+	if node is MultiMeshInstance3D:
+		return (node as MultiMeshInstance3D).multimesh.mesh if (node as MultiMeshInstance3D).multimesh != null else null
+	return (node as MeshInstance3D).mesh if node is MeshInstance3D else null
+
+
+## The lamp heads and rooms of a mesh go dark together, by the middle of the mesh: their materials are shared by the city.
+func _switch_glowing_nodes() -> void:
+	if _areas_now.is_empty() and not _nodes_dark:
+		return
+	_nodes_dark = not _areas_now.is_empty()
+	for id in _glowing.keys():
+		var node: GeometryInstance3D = _glowing[id]
+		if not is_instance_valid(node):
+			_glowing.erase(id)
+			continue
+		if not node.is_inside_tree(): # tiles out of view leave the tree without being freed
+			continue
+		var dark := area_level(node.global_transform * node.get_aabb().get_center()) < 0.5
+		if node is MultiMeshInstance3D:
+			var mm := (node as MultiMeshInstance3D).multimesh
+			if mm == null or mm.mesh == null:
+				continue
+			if dark and not node.has_meta(&"lit_mesh"):
+				node.set_meta(&"lit_mesh", mm.mesh)
+				mm.mesh = _dark_mesh(mm.mesh)
+			elif not dark and node.has_meta(&"lit_mesh"):
+				mm.mesh = node.get_meta(&"lit_mesh")
+				node.remove_meta(&"lit_mesh")
+		elif node is MeshInstance3D and (node as MeshInstance3D).mesh != null:
+			var mi := node as MeshInstance3D
+			for s in mi.mesh.get_surface_count():
+				var m := mi.mesh.surface_get_material(s)
+				var copy: Material = _dark_materials.get(m)
+				# Another override: the tile is being faded in or out
+				var now := mi.get_surface_override_material(s)
+				if dark and now == null and _glows(m):
+					mi.set_surface_override_material(s, _dark_material(m))
+				elif not dark and copy != null and now == copy:
+					mi.set_surface_override_material(s, null)
+	if not _nodes_dark:
+		_dark_materials.clear()
+		_dark_meshes.clear()
+
+
+func _glows(m: Material) -> bool:
+	return m != null and (_rooms.has(m.get_instance_id()) or _signs.has(m.get_instance_id()) or _lamp_lit_materials.has(m.get_instance_id()))
+
+
+func _dark_material(m: Material) -> Material:
+	if not _dark_materials.has(m):
+		var copy: StandardMaterial3D = m.duplicate()
+		copy.emission_enabled = false
+		_dark_materials[m] = copy
+	return _dark_materials[m]
+
+
+func _dark_mesh(mesh: Mesh) -> Mesh:
+	if not _dark_meshes.has(mesh):
+		var copy: Mesh = mesh.duplicate()
+		for s in copy.get_surface_count():
+			var m := mesh.surface_get_material(s)
+			if _glows(m):
+				copy.surface_set_material(s, _dark_material(m))
+		_dark_meshes[mesh] = copy
+	return _dark_meshes[mesh]
+
+
 # --- Per frame ----------------------------------------------------------------------------
 
 func _process(_delta: float) -> void:
 	if atmosphere == null or atmosphere.celestial_lights == null:
 		return
 	var sun_el: float = atmosphere.celestial_lights.sun_azimuth_elevation.y
-	night = smoothstep(lights_on_elevation, lights_on_elevation - 4.0, sun_el) if enabled else 0.0
+	var dark := smoothstep(lights_on_elevation, lights_on_elevation - 4.0, sun_el)
+	night = dark if enabled else 0.0
 	var exposure := atmosphere.exposure
 	var cam := get_viewport().get_camera_3d()
 	var cam_pos := cam.global_position if cam != null else Vector3.ZERO
@@ -643,6 +898,11 @@ func _process(_delta: float) -> void:
 	var extinction := atmosphere.haze_extinction_km() / 1000.0
 	if atmosphere.fog_light_transmittance(atmosphere.camera_radius_km) < 1.0:
 		extinction += atmosphere.fog_extinction_km() / 1000.0
+	_levels.clear()
+	_place_areas()
+	if tileset != null and tileset.has_method(&"update_lights"):
+		# Every hour the count starts again, so that it stays exact in the shaders
+		tileset.update_lights(dark, flash_time if not is_nan(flash_time) else fmod(Time.get_unix_time_from_system(), 3600.0), extinction)
 
 	# Lamps: their light material glows, the sprites, the real lights near the camera
 	for id in _lamp_lit_materials.keys():
@@ -652,23 +912,29 @@ func _process(_delta: float) -> void:
 			continue
 		m.emission_enabled = night > 0.0
 		m.emission = lamp_color
-		m.emission_energy_multiplier = minf(PI * lamp_luminance * exposure, lamp_max_display) * night
-	_sprite_material.set_shader_parameter(&"color", Vector3(lamp_color.r, lamp_color.g, lamp_color.b))
+		m.emission_energy_multiplier = minf(PI * lamp_luminance * exposure, lamp_max_display) * night \
+				* light_level(m.get_meta(&"light_group", STREET_LAMPS))
 	# A sprite of sprite_size stands for the lamp: its brightness at the core, at most lamp_max_display
-	_sprite_material.set_shader_parameter(&"energy", minf(PI * lamp_intensity / (sprite_size * sprite_size * 0.25) * exposure, lamp_max_display) * night)
-	_sprite_material.set_shader_parameter(&"size", sprite_size)
-	_sprite_material.set_shader_parameter(&"fade", sprite_fade)
-	_sprite_material.set_shader_parameter(&"extinction", extinction)
+	var sprite_energy := minf(PI * lamp_intensity / (sprite_size * sprite_size * 0.25) * exposure, lamp_max_display) * night
+	for group in _sprite_materials:
+		var m: ShaderMaterial = _sprite_materials[group]
+		m.set_shader_parameter(&"color", Vector3(lamp_color.r, lamp_color.g, lamp_color.b))
+		m.set_shader_parameter(&"energy", sprite_energy * light_level(group))
+		m.set_shader_parameter(&"size", sprite_size)
+		m.set_shader_parameter(&"fade", sprite_fade)
+		m.set_shader_parameter(&"extinction", extinction)
+		_set_areas(m)
 	var now := Time.get_ticks_msec() * 0.001
 	if now >= _next_update:
 		_next_update = now + 0.25
 		_update_lights(cam_pos, exposure)
 		_update_glow(cam_pos)
+		_switch_glowing_nodes()
 	else:
 		_place_lights()
-		for light in _lights:
-			if light.visible:
-				light.light_energy = _lamp_light_energy(exposure)
+		for j in _lights.size():
+			if _lights[j].visible:
+				_lights[j].light_energy = _lamp_light_energy(exposure) * _light_lamp_level(j)
 
 	_update_lanterns(exposure)
 
@@ -681,7 +947,7 @@ func _process(_delta: float) -> void:
 		else:
 			_detach_windows()
 	if windows_on:
-		var energy := minf(PI * window_luminance * exposure, window_max_display) * night
+		var energy := minf(PI * window_luminance * exposure, window_max_display) * night * light_level(WINDOWS)
 		for id in _facades:
 			var w: ShaderMaterial = _facades[id][1]
 			if w == null:
@@ -690,6 +956,7 @@ func _process(_delta: float) -> void:
 			w.set_shader_parameter(&"lit_fraction", lit_fraction)
 			w.set_shader_parameter(&"color", Vector3(window_color.r, window_color.g, window_color.b))
 			w.set_shader_parameter(&"extinction", extinction)
+			_set_areas(w)
 
 	# Rooms
 	var room_energy := minf(PI * room_luminance * exposure, room_max_display) * night
@@ -698,7 +965,13 @@ func _process(_delta: float) -> void:
 		if not is_instance_valid(room):
 			_rooms.erase(id)
 			continue
-		room.emission_energy_multiplier = room_energy * room_light(_rooms[id][1], lit_fraction)
+		room.emission_energy_multiplier = room_energy * room_light(_rooms[id][1], lit_fraction) \
+				* light_level(room.get_meta(&"light_group", WINDOWS))
+	for id in _signs.keys():
+		if is_instance_valid(_signs[id][0]):
+			(_signs[id][0] as StandardMaterial3D).emission_energy_multiplier = _signs[id][1] * light_level(_signs[id][0].get_meta(&"light_group"))
+		else:
+			_signs.erase(id)
 
 
 ## Average illuminance of the lit ground around the camera, from the lamps within a radius that grows with the
