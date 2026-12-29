@@ -1556,12 +1556,18 @@ std::vector<Ref<MultiMesh>> CesiumGDModelLoader::create_instanced_multimeshes(co
 				surfaces.push_back(&surface);
 			}
 		}
-		const size_t perMesh = options.splitPrototypes ? 1 : std::max<size_t>(surfaces.size(), 1);
+		// A lamp stays in one piece: NightLights finds its light by the shape of the whole model
+		const bool lamp = std::any_of(surfaces.begin(), surfaces.end(), [&](const TileSurfaceData* surface) {
+			const int32_t mi = surface->materialIndex;
+			return mi >= 0 && mi < static_cast<int32_t>(data.materials.size()) && data.materials[mi].surfaceMaterial == "light";
+		});
+		const bool split = options.splitPrototypes && !lamp;
+		const size_t perMesh = split ? 1 : std::max<size_t>(surfaces.size(), 1);
 		for (size_t first = 0; first < surfaces.size(); first += perMesh) {
 			const std::vector<const TileSurfaceData*> group(surfaces.begin() + first, surfaces.begin() + std::min(first + perMesh, surfaces.size()));
 			std::vector<Ref<Material>> materials;
 			std::string key = "proto:" + prototype.key;
-			if (options.splitPrototypes) {
+			if (split) {
 				key += "#" + std::to_string(first);
 			}
 			bool casts = false;
