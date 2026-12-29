@@ -45,12 +45,15 @@ func _run() -> void:
 		_check(cast[2].triangles < 3000 and not cast[2].levels.is_empty(), "a ball of 4800 with %d, then %s" % [cast[2].triangles, cast[2].levels])
 		_check(cast[2].size.is_equal_approx(drawn[1].size) or (cast[2].size - drawn[1].size).length() < 0.1, "and it is as large: %s" % cast[2].size)
 	var piece: Array = with.get("piece %d" % OFF, [])
-	_check(piece.size() == 2 and not piece[0].levels.is_empty() and not with.has("piece %d" % ON), "the instanced ball has coarser levels")
+	_check(piece.size() == 3 and not piece[0].levels.is_empty() and not with.has("piece %d" % ON), "the instanced ball has coarser levels")
 	var piece_cast: Array = with.get("piece %d" % ONLY, [])
-	_check(piece_cast.size() == 2 and piece_cast[0].triangles == 2 and piece_cast[1].cull == BaseMaterial3D.CULL_DISABLED, "its leaf and the ball's shape are only in the shadow maps")
+	_check(piece_cast.size() == 3 and piece_cast[0].triangles == 2 and piece_cast[1].cull == BaseMaterial3D.CULL_DISABLED, "its leaf and the ball's shape are only in the shadow maps")
+	if piece_cast.size() == 3:
+		var areas: Array = piece_cast[2].areas
+		_check(areas.min() > 2.0 * 6.0 * 4.0 * 0.9 and piece_cast[2].triangles < 100, "a thin awning covers as much in every level: %s m2" % [areas])
 
 	var without := await _load(false)
-	_check(without.get("mesh %d" % ON, []).size() == 3 and without.get("piece %d" % ON, []).size() == 2 and without.size() == 2, "off: the drawn surfaces cast %s" % [without.keys()])
+	_check(without.get("mesh %d" % ON, []).size() == 3 and without.get("piece %d" % ON, []).size() == 3 and without.size() == 2, "off: the drawn surfaces cast %s" % [without.keys()])
 	print("[shapes] %s" % ("PASS" if _ok else "FAIL"))
 	quit(0 if _ok else 1)
 
@@ -89,15 +92,28 @@ func _load(shapes: bool) -> Dictionary:
 				var arrays := mesh.surface_get_arrays(s)
 				var material: BaseMaterial3D = mesh.surface_get_material(s)
 				var levels := []
+				var areas := [_area(arrays[Mesh.ARRAY_VERTEX], arrays[Mesh.ARRAY_INDEX])]
 				var index_bytes := 2 if mesh.surface_get_array_len(s) <= 65536 else 4
 				for level in RenderingServer.mesh_get_surface(mesh.get_rid(), s).get("lods", []):
 					levels.append(level.index_data.size() / index_bytes / 3)
-				found.get_or_add(kind, []).append({"triangles": mesh.surface_get_array_index_len(s) / 3, "levels": levels, "size": mesh.get_aabb().size,
+					var indices := PackedInt32Array()
+					for i in level.index_data.size() / index_bytes:
+						indices.append(level.index_data.decode_u16(i * 2) if index_bytes == 2 else level.index_data.decode_u32(i * 4))
+					areas.append(_area(arrays[Mesh.ARRAY_VERTEX], indices))
+				found.get_or_add(kind, []).append({"triangles": mesh.surface_get_array_index_len(s) / 3, "levels": levels, "areas": areas, "size": mesh.get_aabb().size,
 					"transparency": material.transparency, "cull": material.cull_mode, "uv": arrays[Mesh.ARRAY_TEX_UV] != null})
 	scene.queue_free()
 	await process_frame
 	await process_frame
 	return found
+
+
+func _area(vertices: PackedVector3Array, indices: PackedInt32Array) -> float:
+	var area := 0.0
+	for i in range(0, indices.size(), 3):
+		var a := vertices[indices[i]]
+		area += (vertices[indices[i + 1]] - a).cross(vertices[indices[i + 2]] - a).length() * 0.5
+	return area
 
 
 func _accessor(data: PackedByteArray, component: int, count: int, type: String, more := {}) -> int:
@@ -138,14 +154,21 @@ func _write_tileset() -> void:
 	ball.radius = 1.5
 	ball.height = 3.0
 	var leaf := PlaneMesh.new()
+	var awning := BoxMesh.new()
+	awning.size = Vector3(6, 0.03, 4)
+	awning.subdivide_width = 11
+	awning.subdivide_depth = 7
 	var picture := Image.create(4, 4, false, Image.FORMAT_RGBA8)
 	picture.fill(Color(0.2, 0.6, 0.2, 1.0))
 	var merged := [_primitive(sheet, Vector3.ZERO, 0), _primitive(ball, Vector3(0, 3, 0), 1), _primitive(leaf, Vector3(6, 3, 0), 2)]
 	var single := [_primitive(ball, Vector3.ZERO, 1), _primitive(leaf, Vector3(0, 2, 0), 2)]
+	var plate := [_primitive(awning, Vector3.ZERO, 0)]
 	var places := _accessor(PackedVector3Array([Vector3(-6, 3, 0), Vector3(6, 6, 0)]).to_byte_array(), 5126, 2, "VEC3")
-	_write("shapes.gltf", {"asset": {"version": "2.0"}, "extensionsUsed": ["EXT_mesh_gpu_instancing"], "scene": 0, "scenes": [{"nodes": [0, 1]}],
-		"nodes": [{"mesh": 0}, {"mesh": 1, "extensions": {"EXT_mesh_gpu_instancing": {"attributes": {"TRANSLATION": places}}}}],
-		"meshes": [{"primitives": merged}, {"primitives": single, "extras": {"prototype": "ball"}}],
+	_write("shapes.gltf", {"asset": {"version": "2.0"}, "extensionsUsed": ["EXT_mesh_gpu_instancing"], "scene": 0, "scenes": [{"nodes": [0, 1, 2]}],
+		"nodes": [{"mesh": 0}, {"mesh": 1, "extensions": {"EXT_mesh_gpu_instancing": {"attributes": {"TRANSLATION": places}}}},
+			{"mesh": 2, "extensions": {"EXT_mesh_gpu_instancing": {"attributes": {"TRANSLATION": places}}}}],
+		"meshes": [{"primitives": merged}, {"primitives": single, "extras": {"prototype": "ball"}},
+			{"primitives": plate, "extras": {"prototype": "awning"}}],
 		"materials": [{}, {"doubleSided": true}, {"doubleSided": true, "alphaMode": "MASK", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
 		"textures": [{"source": 0}], "images": [{"uri": "data:image/png;base64," + Marshalls.raw_to_base64(picture.save_png_to_buffer())}],
 		"accessors": _accessors, "bufferViews": _views,

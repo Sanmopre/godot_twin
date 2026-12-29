@@ -3,9 +3,11 @@
 #include <meshoptimizer.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <iterator>
+#include <numeric>
 #include <unordered_map>
 
 using namespace godot;
@@ -15,7 +17,7 @@ namespace {
 /// What the shadow shapes may be off by at any distance (m). A texel of the sharpest sun shadow is more than 0.1 m.
 constexpr float SHADOW_ERROR = 0.03f;
 /// The further levels, for casters where the error is less than a pixel.
-constexpr float SHADOW_LEVELS[] = { 0.1f, 0.3f, 1.0f, 3.0f };
+constexpr float SHADOW_LEVELS[] = { 0.1f, 0.3f, 1.0f };
 constexpr float DRAWN_LEVELS[] = { 0.01f, 0.03f, 0.1f, 0.3f };
 /// Levels are drawn where their error is less than 1 / this of a pixel: thin bars get lighter before they are a pixel wide.
 constexpr float DRAWN_MARGIN = 2.0f;
@@ -40,11 +42,19 @@ bool is_cutout(const TileSurfaceData& surface, const std::vector<TileMaterialDat
 	return material != nullptr && material->alphaMode == 1;
 }
 
-PackedInt32Array to_indices(const std::vector<uint32_t>& indices, size_t count) {
+/// The indices in the order that suits the graphics card's vertex cache.
+PackedInt32Array to_indices(const std::vector<uint32_t>& indices, size_t vertices) {
 	PackedInt32Array out;
-	out.resize(static_cast<int64_t>(count));
-	std::copy_n(indices.data(), count, reinterpret_cast<uint32_t*>(out.ptrw()));
+	out.resize(static_cast<int64_t>(indices.size()));
+	meshopt_optimizeVertexCache(reinterpret_cast<uint32_t*>(out.ptrw()), indices.data(), indices.size(), vertices);
 	return out;
+}
+
+/// Adds a level when it leaves out enough of the one before.
+void add_level(std::vector<std::pair<float, std::vector<uint32_t>>>& levels, float error, const std::vector<uint32_t>& indices, size_t before) {
+	if (!indices.empty() && (before == SIZE_MAX || indices.size() <= before * WORTH)) {
+		levels.push_back({ error, indices });
+	}
 }
 
 /// Positions and triangles, vertices at the same millimetre joined whatever surface they come from.
@@ -83,41 +93,201 @@ private:
 	std::unordered_map<Key, uint32_t, Hash> m_at;
 };
 
+/// Simplifies a mesh to several errors, without losing any of its parts. The simplifier measures how far surfaces move, and
+/// a thin plate (an awning, a sign, a balcony's floor) whose two sides have met can shrink to nothing without moving at all.
+/// So each connected part is compared with the original: one that lost some of what it covers as seen along an axis keeps the triangles of the finer level.
+class PartSimplifier {
+public:
+	PartSimplifier(const float* positions, size_t vertices, const std::vector<uint32_t>& indices) :
+			m_positions(positions), m_vertices(vertices), m_original(indices), m_level(indices), m_part(vertices) {
+		// Parts: connected through shared positions, whatever seams the drawn vertices have
+		std::vector<uint32_t> parent(vertices);
+		std::vector<uint32_t> same(vertices);
+		meshopt_generateVertexRemap(same.data(), nullptr, vertices, positions, vertices, sizeof(float) * 3);
+		std::iota(parent.begin(), parent.end(), 0u);
+		const auto root = [&](uint32_t v) {
+			while (parent[v] != v) {
+				v = parent[v] = parent[parent[v]];
+			}
+			return v;
+		};
+		for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+			const uint32_t a = root(same[indices[i]]);
+			parent[root(same[indices[i + 1]])] = a;
+			parent[root(same[indices[i + 2]])] = a;
+		}
+		std::vector<uint32_t> number(vertices, UINT32_MAX);
+		for (size_t v = 0; v < vertices; ++v) {
+			uint32_t& n = number[root(same[v])];
+			if (n == UINT32_MAX) {
+				n = m_parts++;
+			}
+			m_part[v] = n;
+		}
+		make_boxes();
+	}
+
+	/// The next coarser level. `simplify(out, in, error)` returns how many indices it wrote.
+	template <typename Simplify>
+	const std::vector<uint32_t>& next(float error, Simplify simplify) {
+		const std::vector<Outline> whole = outlines(m_original, error);
+		std::vector<bool> open(m_parts, true); // no triangles for this level yet
+		std::vector<uint32_t> level;
+		level.reserve(m_level.size());
+		const auto take = [&](const std::vector<uint32_t>& from, const std::vector<bool>& parts, std::vector<uint32_t>& to) {
+			for (size_t i = 0; i + 2 < from.size(); i += 3) {
+				if (parts[m_part[from[i]]]) {
+					to.insert(to.end(), { from[i], from[i + 1], from[i + 2] });
+				}
+			}
+		};
+		// A part that does not survive this error may still have flat detail to lose with a smaller one
+		for (const float share : { 1.0f, 0.25f, 0.06f }) {
+			std::vector<uint32_t> rest;
+			take(m_original, open, rest);
+			if (rest.empty()) {
+				break;
+			}
+			std::vector<uint32_t> coarser(rest.size());
+			coarser.resize(simplify(coarser.data(), rest, error * share));
+			const std::vector<Outline> now = outlines(coarser, error);
+			std::vector<bool> good(m_parts);
+			for (uint32_t p = 0; p < m_parts; ++p) {
+				// (what is smaller than the error may disappear)
+				good[p] = open[p] && (m_boxes[p].size() <= error * 2.0f || !lost_some(whole[p], now[p]));
+				open[p] = open[p] && !good[p];
+			}
+			take(coarser, good, level);
+		}
+		take(m_level, open, level);
+		m_level = std::move(level);
+		return m_level;
+	}
+
+private:
+	static constexpr int GRID = 32;
+	struct Box {
+		float low[3] = { INFINITY, INFINITY, INFINITY };
+		float high[3] = { -INFINITY, -INFINITY, -INFINITY };
+		float size() const { return std::max({ high[0] - low[0], high[1] - low[1], high[2] - low[2] }); }
+	};
+	/// What a part covers as seen along each axis: a bit per cell of a grid over the part.
+	struct Outline {
+		uint32_t rows[3][GRID] = {};
+	};
+
+	void make_boxes() {
+		m_boxes.resize(m_parts);
+		for (const uint32_t i : m_original) {
+			Box& box = m_boxes[m_part[i]];
+			for (int axis = 0; axis < 3; ++axis) {
+				box.low[axis] = std::min(box.low[axis], m_positions[i * 3 + axis]);
+				box.high[axis] = std::max(box.high[axis], m_positions[i * 3 + axis]);
+			}
+		}
+	}
+
+	float cell(const Box& box, float error) const { return std::max(box.size() / (GRID - 1), error); }
+
+	std::vector<Outline> outlines(const std::vector<uint32_t>& indices, float error) const {
+		std::vector<Outline> parts(m_parts);
+		for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+			const uint32_t part = m_part[indices[i]];
+			const Box& box = m_boxes[part];
+			const float scale = 1.0f / cell(box, error);
+			float a[3], u[3], v[3];
+			float longest = 0.0f;
+			for (int axis = 0; axis < 3; ++axis) {
+				a[axis] = (m_positions[indices[i] * 3 + axis] - box.low[axis]) * scale;
+				u[axis] = (m_positions[indices[i + 1] * 3 + axis] - box.low[axis]) * scale - a[axis];
+				v[axis] = (m_positions[indices[i + 2] * 3 + axis] - box.low[axis]) * scale - a[axis];
+				longest = std::max({ longest, std::abs(u[axis]), std::abs(v[axis]), std::abs(u[axis] - v[axis]) });
+			}
+			const int steps = std::max(1, static_cast<int>(std::ceil(longest)));
+			for (int s = 0; s <= steps; ++s) {
+				for (int t = 0; s + t <= steps; ++t) {
+					int at[3];
+					for (int axis = 0; axis < 3; ++axis) {
+						at[axis] = std::clamp(static_cast<int>(a[axis] + (u[axis] * s + v[axis] * t) / steps), 0, GRID - 1);
+					}
+					for (int axis = 0; axis < 3; ++axis) {
+						parts[part].rows[axis][at[(axis + 1) % 3]] |= 1u << at[(axis + 2) % 3];
+					}
+				}
+			}
+		}
+		return parts;
+	}
+
+	/// Whether a twentieth or more of what the part covered is now more than a cell away from what it covers.
+	static bool lost_some(const Outline& whole, const Outline& now) {
+		for (int axis = 0; axis < 3; ++axis) {
+			int covered = 0;
+			int lost = 0;
+			for (int row = 0; row < GRID; ++row) {
+				uint32_t near = now.rows[axis][row] | (row > 0 ? now.rows[axis][row - 1] : 0u) | (row + 1 < GRID ? now.rows[axis][row + 1] : 0u);
+				near |= near << 1 | near >> 1;
+				covered += std::popcount(whole.rows[axis][row]);
+				lost += std::popcount(whole.rows[axis][row] & ~near);
+			}
+			if (lost * 20 > covered) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	const float* m_positions;
+	size_t m_vertices;
+	const std::vector<uint32_t>& m_original;
+	std::vector<uint32_t> m_level;
+	std::vector<uint32_t> m_part; // of each vertex
+	uint32_t m_parts = 0;
+	std::vector<Box> m_boxes;
+};
+
 TileSurfaceData to_surface(Shape& shape) {
 	TileSurfaceData surface;
 	surface.shadowOnly = true;
 	size_t vertices = shape.positions.size() / 3;
-	std::vector<uint32_t> level(shape.indices.size());
-	const size_t count = vertices == 0 ? 0 : meshopt_simplify(level.data(), shape.indices.data(), shape.indices.size(), shape.positions.data(), vertices, sizeof(float) * 3, 0, SHADOW_ERROR, OPTIONS, nullptr);
-	if (count == 0) {
+	if (vertices == 0) {
+		return surface;
+	}
+	std::vector<std::pair<float, std::vector<uint32_t>>> levels;
+	PartSimplifier parts(shape.positions.data(), vertices, shape.indices);
+	const auto simplify = [&](uint32_t* out, const std::vector<uint32_t>& in, float error) {
+		return meshopt_simplify(out, in.data(), in.size(), shape.positions.data(), vertices, sizeof(float) * 3, 0, error, OPTIONS, nullptr);
+	};
+	add_level(levels, SHADOW_ERROR, parts.next(SHADOW_ERROR, simplify), SIZE_MAX);
+	if (levels.empty()) {
 		return surface; // nothing a shadow map could show
 	}
-	level.resize(count);
-	meshopt_optimizeVertexCache(level.data(), level.data(), count, vertices);
-	std::vector<float> used(shape.positions.size());
-	vertices = meshopt_optimizeVertexFetch(used.data(), level.data(), count, shape.positions.data(), vertices, sizeof(float) * 3);
-	surface.vertices.resize(static_cast<int64_t>(vertices));
+	for (const float error : SHADOW_LEVELS) {
+		add_level(levels, error, parts.next(error, simplify), levels.back().second.size());
+	}
+	std::vector<uint32_t> joined;
+	for (const auto& [error, indices] : levels) {
+		joined.insert(joined.end(), indices.begin(), indices.end());
+	}
+	std::vector<uint32_t> place(vertices);
+	const size_t used = meshopt_optimizeVertexFetchRemap(place.data(), joined.data(), joined.size(), vertices);
+	surface.vertices.resize(static_cast<int64_t>(used));
 	Vector3* out = surface.vertices.ptrw();
 	for (size_t i = 0; i < vertices; ++i) {
-		out[i] = Vector3(used[i * 3], used[i * 3 + 1], used[i * 3 + 2]);
+		if (place[i] != UINT32_MAX) {
+			out[place[i]] = Vector3(shape.positions[i * 3], shape.positions[i * 3 + 1], shape.positions[i * 3 + 2]);
+		}
 	}
-	surface.indices = to_indices(level, count);
-	// Each level from the one before: much faster than from the start, and the errors add up to little more than the last
-	float error = SHADOW_ERROR;
-	std::vector<uint32_t> coarser(count);
-	for (const float target : SHADOW_LEVELS) {
-		const size_t n = meshopt_simplify(coarser.data(), level.data(), level.size(), used.data(), vertices, sizeof(float) * 3, 0, target, OPTIONS, nullptr);
-		if (n == 0) {
-			break;
+	for (auto& [error, indices] : levels) {
+		for (uint32_t& i : indices) {
+			i = place[i];
 		}
-		if (n > level.size() * WORTH) {
-			continue;
+		const PackedInt32Array ordered = to_indices(indices, used);
+		if (surface.indices.is_empty()) {
+			surface.indices = ordered;
+		} else {
+			surface.levels.push_back({ error, ordered });
 		}
-		error += target;
-		level.assign(coarser.begin(), coarser.begin() + n);
-		std::vector<uint32_t> ordered(n);
-		meshopt_optimizeVertexCache(ordered.data(), level.data(), n, vertices);
-		surface.levels.push_back({ error, to_indices(ordered, n) });
 	}
 	return surface;
 }
@@ -213,26 +383,21 @@ std::vector<std::vector<TileSurfaceData::Level>> TileDetail::make_levels(const s
 				attributes[i * 5 + 4] = static_cast<float>(surface.uv0.ptr()[i].y);
 			}
 		}
-		std::vector<uint32_t> level(static_cast<size_t>(surface.indices.size()));
-		std::copy_n(reinterpret_cast<const uint32_t*>(surface.indices.ptr()), level.size(), level.data());
-		std::vector<uint32_t> coarser(level.size());
-		float error = 0.0f;
+		const uint32_t* first = reinterpret_cast<const uint32_t*>(surface.indices.ptr());
+		const std::vector<uint32_t> whole(first, first + surface.indices.size());
+		PartSimplifier parts(positions.data(), vertices, whole);
+		std::vector<std::pair<float, std::vector<uint32_t>>> made;
 		for (const float target : DRAWN_LEVELS) {
-			const float w = target * 0.5f;
-			const float weights[5] = { w, w, w, w, w };
-			const size_t n = meshopt_simplifyWithAttributes(coarser.data(), level.data(), level.size(), positions.data(), vertices, sizeof(float) * 3,
-					attributes.data(), sizeof(float) * 5, weights, 5, nullptr, 0, target, OPTIONS, nullptr);
-			if (n == 0) {
-				break;
-			}
-			if (n > level.size() * WORTH) {
-				continue;
-			}
-			error += target;
-			level.assign(coarser.begin(), coarser.begin() + n);
-			std::vector<uint32_t> ordered(n);
-			meshopt_optimizeVertexCache(ordered.data(), level.data(), n, vertices);
-			levels[s].push_back({ error * DRAWN_MARGIN, to_indices(ordered, n) });
+			const std::vector<uint32_t>& level = parts.next(target, [&](uint32_t* out, const std::vector<uint32_t>& in, float error) {
+				const float w = error * 0.5f;
+				const float weights[5] = { w, w, w, w, w };
+				return meshopt_simplifyWithAttributes(out, in.data(), in.size(), positions.data(), vertices, sizeof(float) * 3,
+						attributes.data(), sizeof(float) * 5, weights, 5, nullptr, 0, error, OPTIONS, nullptr);
+			});
+			add_level(made, target, level, made.empty() ? whole.size() : made.back().second.size());
+		}
+		for (const auto& [error, indices] : made) {
+			levels[s].push_back({ error * DRAWN_MARGIN, to_indices(indices, vertices) });
 		}
 	}
 	return levels;
