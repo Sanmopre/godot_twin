@@ -348,6 +348,12 @@ After a camera jump, call `reset_history()` on the node to discard the temporal 
 - **Lanterns**: every other lamp whose glass is a transparent or emissive material of `lamp_surfaces`, also when it is merged into the mesh of a tile, as in detailed districts. Each one gets an OmniLight3D (`lantern_intensity`, cd, reach `lantern_range`) that lights the walls and the street around it, up to `lantern_distance` from the camera. Flat panels at least `min_panel_width` wide are the lamps of tall road lights and get a SpotLight3D that lights the road below.
 - **City glow**: the lamps around the camera light the fog and the clouds from below (`Atmosphere.ground_glow_luminance`); `exposure_weight` of their light counts in the exposure, so the night stays readable.
 
+**Switching.** `set_light_group(group, level)` dims or switches off (0) a group: `city/street_lamps`, `city/windows`,
+`district/<name>` for a detailed district, or any group of the tileset's own lights (see Airport lights).
+`set_light_area(name, latitude, longitude, radius, level)` does so for the street lamps, lanterns, windows and rooms in a circle
+on the ground, up to 16 of them; `clear_light_area(name)` gives the light back. Lamp heads and rooms are switched mesh by mesh,
+by its middle. Runway and warning lights follow their groups only.
+
 Everything is in physical units times the Atmosphere's exposure: invisible by day, in proportion to the moonlight at night.
 
 ## Ocean (sea and shore waves)
@@ -378,6 +384,15 @@ Materials whose glTF `extras` carry `light` are light materials (e.g. the airpor
 - `KHR_materials_emissive_strength` is read into the emission energy;
 - `Cesium3DTileset.light_emission_scale` multiplies their emission, also for the lights already loaded (e.g. brighter
   at night);
+- a lamp behaves as its material's `extras` say (the tiler's README, "Lights: directional, flashing, switchable"):
+  `light_beam` (the lens shines along its normal), `light_below` (another colour seen from below: a PAPI unit is white above
+  its angle and red below), `light_flash` (period, on, phase), `light_hours` (only at night or by day) and
+  `light_intensity` (how far it is seen). The colours come from the angle to each camera, so every view sees its own;
+- `light_group` is a path, such as `airport/SVQ/09-27/papi`. `set_light_group_level(group, level)` switches (0) or
+  dims every lamp whose path starts with `group`, also in tiles that load later; a longer path wins over a shorter one.
+  `get_light_groups()` lists those of the loaded tiles, `clear_light_group_levels()` sets all back to 1;
+- `update_lights(night, flash_time, extinction)` tells the lamps the time of day, the time of the flashes and the haze.
+  A NightLights node calls it every frame, with UTC as the flash time, so computers side by side flash together;
 - `light_sprites` (default on): each lamp also gets a camera-facing quad, built on the load worker. Its shader keeps
   it at least 4 px wide, dims it once it is larger than the lamp so distant rows stay points, and fades it out at
   6-15 km. Size and fade follow each camera's zoom (`reference_fov`, 75°).

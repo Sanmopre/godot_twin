@@ -355,29 +355,87 @@ bool Cesium3DTileset::get_ignore_khr_materials_unlit() const
 	return this->m_ignoreKhrMaterialsUnlit;
 }
 
-void Cesium3DTileset::set_light_emission_scale(double scale)
+void Cesium3DTileset::refresh_lights(bool flashingOnly)
 {
-	this->m_lightEmissionScale = scale;
 	size_t kept = 0;
 	for (uint64_t id : this->m_lightMaterials) {
 		Material* material = Object::cast_to<Material>(ObjectDB::get_instance(ObjectID(id)));
 		if (material == nullptr) {
 			continue; // freed with its last tile
 		}
-		const double strength = material->get_meta("emissive_strength", 1.0);
-		if (StandardMaterial3D* standard = Object::cast_to<StandardMaterial3D>(material)) {
-			standard->set_emission_energy_multiplier(strength * scale);
-		} else if (ShaderMaterial* sprite = Object::cast_to<ShaderMaterial>(material)) {
-			sprite->set_shader_parameter("energy", strength * scale);
+		if (!flashingOnly || material->has_meta("light_flash")) {
+			CesiumGDModelLoader::update_light_material(material, this->m_lightState);
 		}
 		this->m_lightMaterials[kept++] = id;
 	}
 	this->m_lightMaterials.resize(kept);
 }
 
+void Cesium3DTileset::set_light_emission_scale(double scale)
+{
+	this->m_lightState.scale = static_cast<float>(scale);
+	this->refresh_lights();
+}
+
 double Cesium3DTileset::get_light_emission_scale() const
 {
-	return this->m_lightEmissionScale;
+	return this->m_lightState.scale;
+}
+
+void Cesium3DTileset::set_light_group_level(const String& group, double level)
+{
+	const std::string path = group.strip_edges().trim_suffix("/").utf8().get_data();
+	ERR_FAIL_COND_MSG(path.empty(), "A light group needs a name.");
+	this->m_lightState.levels[path] = static_cast<float>(CLAMP(level, 0.0, 1.0));
+	this->refresh_lights();
+}
+
+double Cesium3DTileset::get_light_group_level(const String& group) const
+{
+	return this->m_lightState.level(group.utf8().get_data());
+}
+
+void Cesium3DTileset::clear_light_group_levels()
+{
+	this->m_lightState.levels.clear();
+	this->refresh_lights();
+}
+
+Dictionary Cesium3DTileset::get_light_group_levels() const
+{
+	Dictionary out;
+	for (const auto& [group, level] : this->m_lightState.levels) {
+		out[String::utf8(group.c_str())] = level;
+	}
+	return out;
+}
+
+PackedStringArray Cesium3DTileset::get_light_groups() const
+{
+	PackedStringArray out;
+	for (uint64_t id : this->m_lightMaterials) {
+		Material* material = Object::cast_to<Material>(ObjectDB::get_instance(ObjectID(id)));
+		if (material == nullptr || !material->has_meta("light_group")) {
+			continue;
+		}
+		const String group = material->get_meta("light_group");
+		if (!out.has(group)) {
+			out.push_back(group);
+		}
+	}
+	out.sort();
+	return out;
+}
+
+void Cesium3DTileset::update_lights(double night, double flash_time, double extinction)
+{
+	const bool all = std::abs(night - this->m_lightState.night) > 1e-4 || std::abs(extinction - this->m_lightState.extinction) > 1e-3 * this->m_lightState.extinction;
+	this->m_lightState.time = static_cast<float>(flash_time);
+	if (all) {
+		this->m_lightState.night = static_cast<float>(night);
+		this->m_lightState.extinction = static_cast<float>(extinction);
+	}
+	this->refresh_lights(!all);
 }
 
 Ref<Shader> Cesium3DTileset::light_sprite_shader()
@@ -386,6 +444,14 @@ Ref<Shader> Cesium3DTileset::light_sprite_shader()
 		this->m_lightSpriteShader = CesiumGDModelLoader::create_light_sprite_shader();
 	}
 	return this->m_lightSpriteShader;
+}
+
+Ref<Shader> Cesium3DTileset::light_lamp_shader()
+{
+	if (this->m_lightLampShader.is_null()) {
+		this->m_lightLampShader = CesiumGDModelLoader::create_light_lamp_shader();
+	}
+	return this->m_lightLampShader;
 }
 
 void Cesium3DTileset::set_light_sprites(bool enabled)
@@ -1121,6 +1187,12 @@ void Cesium3DTileset::_bind_methods()
 	ClassDB::bind_method(D_METHOD("set_light_emission_scale", "scale"), &Cesium3DTileset::set_light_emission_scale);
 	ClassDB::bind_method(D_METHOD("get_light_emission_scale"), &Cesium3DTileset::get_light_emission_scale);
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "light_emission_scale", PROPERTY_HINT_RANGE, "0,100,0.1,or_greater"), "set_light_emission_scale", "get_light_emission_scale");
+	ClassDB::bind_method(D_METHOD("set_light_group_level", "group", "level"), &Cesium3DTileset::set_light_group_level);
+	ClassDB::bind_method(D_METHOD("get_light_group_level", "group"), &Cesium3DTileset::get_light_group_level);
+	ClassDB::bind_method(D_METHOD("clear_light_group_levels"), &Cesium3DTileset::clear_light_group_levels);
+	ClassDB::bind_method(D_METHOD("get_light_group_levels"), &Cesium3DTileset::get_light_group_levels);
+	ClassDB::bind_method(D_METHOD("get_light_groups"), &Cesium3DTileset::get_light_groups);
+	ClassDB::bind_method(D_METHOD("update_lights", "night", "flash_time", "extinction"), &Cesium3DTileset::update_lights);
 	ClassDB::bind_method(D_METHOD("set_light_sprites", "enabled"), &Cesium3DTileset::set_light_sprites);
 	ClassDB::bind_method(D_METHOD("get_light_sprites"), &Cesium3DTileset::get_light_sprites);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "light_sprites"), "set_light_sprites", "get_light_sprites");

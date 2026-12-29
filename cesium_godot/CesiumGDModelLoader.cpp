@@ -375,6 +375,49 @@ int32_t image_index_for_texture(const Model& model, int32_t textureIndex, bool* 
 	return texture->source;
 }
 
+/// The numbers of an array in a material's extras; empty unless there are `count` of them.
+std::vector<float> extras_numbers(const CesiumGltf::Material& material, const char* key, size_t count) {
+	std::vector<float> out;
+	auto it = material.extras.find(key);
+	if (it == material.extras.end() || !it->second.isArray() || it->second.getArray().size() != count) {
+		return out;
+	}
+	for (const CesiumUtility::JsonValue& value : it->second.getArray()) {
+		if (!value.isNumber()) {
+			return {};
+		}
+		out.push_back(static_cast<float>(value.getSafeNumberOrDefault<double>(0.0)));
+	}
+	return out;
+}
+
+/// extras.light_group, light_beam, light_below, light_flash and light_hours (see TileMaterialData).
+void extract_light_behaviour(const CesiumGltf::Material& material, TileMaterialData& result) {
+	auto groupIt = material.extras.find("light_group");
+	if (groupIt != material.extras.end() && groupIt->second.isString()) {
+		result.lightGroup = groupIt->second.getString();
+	}
+	if (const std::vector<float> beam = extras_numbers(material, "light_beam", 2); !beam.empty()) {
+		result.lightBeam = Vector2(CLAMP(beam[0], 0.1f, 180.0f), CLAMP(beam[1], 0.1f, 180.0f));
+	}
+	if (const std::vector<float> below = extras_numbers(material, "light_below", 3); !below.empty()) {
+		result.lightTwoColours = true;
+		result.lightBelow = Color(below[0], below[1], below[2]).linear_to_srgb();
+	}
+	if (const std::vector<float> flash = extras_numbers(material, "light_flash", 3); !flash.empty() && flash[0] > 0.0f) {
+		result.lightFlash = Vector3(flash[0], CLAMP(flash[1], 0.0f, flash[0]), flash[2]);
+	}
+	auto intensityIt = material.extras.find("light_intensity");
+	if (intensityIt != material.extras.end() && intensityIt->second.isNumber()) {
+		result.lightIntensity = MAX(static_cast<float>(intensityIt->second.getSafeNumberOrDefault<double>(1.0)), 0.0f);
+	}
+	auto hoursIt = material.extras.find("light_hours");
+	if (hoursIt != material.extras.end() && hoursIt->second.isString()) {
+		const std::string hours = hoursIt->second.getString();
+		result.lightHours = hours == "night" ? 1 : hours == "day" ? 2 : 0;
+	}
+}
+
 TileMaterialData extract_material(const Model& model, const CesiumGltf::Material& material, std::vector<bool>& usedImages) {
 	TileMaterialData result;
 	auto useImage = [&](int32_t imageIndex) {
@@ -437,6 +480,7 @@ TileMaterialData extract_material(const Model& model, const CesiumGltf::Material
 	result.castShadows = shadowIt != material.extras.end() && shadowIt->second.isBool() ? shadowIt->second.getBool() : !result.water;
 	auto lightIt = material.extras.find("light");
 	result.light = lightIt != material.extras.end() && lightIt->second.isBool() && lightIt->second.getBool();
+	extract_light_behaviour(material, result);
 	auto litIt = material.extras.find("lit_share");
 	if (litIt != material.extras.end() && litIt->second.isNumber()) {
 		result.litShare = static_cast<float>(litIt->second.getSafeNumberOrDefault<double>(-1.0));
@@ -897,9 +941,32 @@ struct NodeState {
 
 namespace {
 
+/// Away from the Earth at a point of a tile (its vertices are relative to the anchor, in ECEF axes).
+glm::dvec3 up_at(const glm::dvec3& anchorEcef, const Vector3& point) {
+	return CesiumGeospatial::Ellipsoid::WGS84.geodeticSurfaceNormal(anchorEcef + glm::dvec3(point.x, point.y, point.z));
+}
+
+/// TileSurfaceData::ups for the lamps that are drawn by the lamp shader.
+void add_lamp_ups(const std::vector<TileMaterialData>& materials, const glm::dvec3& anchorEcef, std::vector<TileSurfaceData>& surfaces) {
+	for (TileSurfaceData& surface : surfaces) {
+		if (!surface.hasNormals || surface.materialIndex < 0 || surface.materialIndex >= static_cast<int32_t>(materials.size()) ||
+				!materials[surface.materialIndex].behaves()) {
+			continue;
+		}
+		surface.ups.resize(surface.vertices.size() * 3);
+		float* out = surface.ups.ptrw();
+		for (int64_t i = 0; i < surface.vertices.size(); ++i) {
+			const glm::dvec3 up = up_at(anchorEcef, surface.vertices[i]);
+			for (int k = 0; k < 3; ++k) {
+				*out++ = static_cast<float>(up[k]);
+			}
+		}
+	}
+}
+
 /// A light sprite surface for each light material surface: the lamps are its connected triangles, with vertices at
 /// the same position (within 1 cm) joined, since a lamp's faces have their own vertices for their normals.
-void add_light_sprites(const std::vector<TileMaterialData>& materials, std::vector<TileSurfaceData>& surfaces) {
+void add_light_sprites(const std::vector<TileMaterialData>& materials, const glm::dvec3& anchorEcef, std::vector<TileSurfaceData>& surfaces) {
 	const size_t count = surfaces.size();
 	for (size_t s = 0; s < count; ++s) {
 		const TileSurfaceData& surface = surfaces[s];
@@ -943,6 +1010,7 @@ void add_light_sprites(const std::vector<TileMaterialData>& materials, std::vect
 			}
 		}
 		std::unordered_map<int32_t, AABB> lamps; // root -> bounds
+		std::unordered_map<int32_t, Vector3> axes; // root -> sum of the normals: the way a lens faces
 		std::vector<int32_t> order;
 		for (int64_t i = 0; i < n; ++i) {
 			const int32_t r = find(static_cast<int32_t>(i));
@@ -952,6 +1020,9 @@ void add_light_sprites(const std::vector<TileMaterialData>& materials, std::vect
 				order.push_back(r);
 			} else {
 				it->second.expand_to(v[i]);
+			}
+			if (surface.hasNormals) {
+				axes[r] += surface.normals[i];
 			}
 		}
 		TileSurfaceData sprites;
@@ -966,17 +1037,23 @@ void add_light_sprites(const std::vector<TileMaterialData>& materials, std::vect
 		sprites.uv0.resize(lampCount * 4);
 		sprites.uv1.resize(lampCount * 4);
 		sprites.indices.resize(lampCount * 6);
+		sprites.ups.resize(lampCount * 4 * 3);
 		static const Vector2 corners[4] = { Vector2(0, 0), Vector2(1, 0), Vector2(1, 1), Vector2(0, 1) };
 		for (int64_t l = 0; l < lampCount; ++l) {
 			const AABB& box = lamps[order[l]];
 			const Vector3 centre = box.get_center();
-			const Vector3 normal = centre.length() > 0.0f ? centre.normalized() : Vector3(0, 0, 1);
+			const glm::dvec3 up = up_at(anchorEcef, centre);
+			const Vector3 axis = axes[order[l]];
+			const Vector3 normal = axis.length() > 1e-3f ? axis.normalized() : Vector3(up.x, up.y, up.z);
 			const real_t radius = MAX(box.size.x, MAX(box.size.y, box.size.z)) * 0.5f;
 			for (int c = 0; c < 4; ++c) {
 				sprites.vertices.set(l * 4 + c, centre);
 				sprites.normals.set(l * 4 + c, normal);
 				sprites.uv0.set(l * 4 + c, corners[c]);
 				sprites.uv1.set(l * 4 + c, Vector2(radius, 0));
+				for (int k = 0; k < 3; ++k) {
+					sprites.ups.set((l * 4 + c) * 3 + k, static_cast<float>(up[k]));
+				}
 			}
 			const int32_t b = static_cast<int32_t>(l * 4);
 			const int32_t quad[6] = { b, b + 1, b + 2, b, b + 2, b + 3 };
@@ -1095,8 +1172,9 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 	}
 	add_missing_tangents(data->materials, data->surfaces);
 
+	add_lamp_ups(data->materials, data->anchorEcef, data->surfaces);
 	if (options.lightSprites) {
-		add_light_sprites(data->materials, data->surfaces);
+		add_light_sprites(data->materials, data->anchorEcef, data->surfaces);
 	}
 	// The surfaces that are only for rays go last: a ray hit names the drawn surface by its number
 	std::stable_partition(data->surfaces.begin(), data->surfaces.end(), [](const TileSurfaceData& s) { return !s.rayOnly; });
@@ -1231,12 +1309,81 @@ namespace {
 /// smaller and dimmer, and overlapping far lamps add up to no more than their light. Occlusion is tested against the
 /// depth buffer at the lamp's centre and just above it, not per pixel: the lamp's own fixture or the pavement in
 /// front of it at a grazing view would otherwise cut the point.
-const char* const LIGHT_SPRITE_SHADER = R"(shader_type spatial;
+const char* const LIGHT_SPRITE_HEADER = R"(shader_type spatial;
 render_mode unshaded, blend_add, depth_draw_never, depth_test_disabled, cull_disabled, shadows_disabled;
-
+)";
+const char* const LIGHT_LAMP_HEADER = R"(shader_type spatial;
+render_mode cull_disabled, shadows_disabled;
+)";
+/// How a lamp looks from where the viewer is, and now: shared by the lamps' shader and the sprites'.
+const char* const LIGHT_BEHAVIOUR = R"(
 uniform vec3 color : source_color = vec3(1.0);
+// The colour seen from below the beam's axis (two_colours), as in a PAPI unit
+uniform vec3 color_below : source_color = vec3(1.0);
+uniform bool two_colours = false;
+// Half the height of the zone where the colours mix (degrees): about 3 minutes of arc in all
+uniform float colour_transition = 0.025;
+// Horizontal and vertical half angles (degrees) at which the light has fallen to half; 0: all directions
+uniform vec2 beam = vec2(0.0);
+// Period, time lit in it, phase (s); period 0: steady
+uniform vec3 flash = vec3(0.0);
+uniform float flash_time = 0.0;
+// Haze and fog (1/m)
+uniform float extinction = 0.0;
+
+// The angle of `v` above the horizontal (degrees)
+float elevation(vec3 v, vec3 up) {
+	return degrees(asin(clamp(dot(v, up), -1.0, 1.0)));
+}
+
+// Colour (rgb) and share of its full light (a) that a lamp at `position` (view space), whose lens faces `axis`, sends to
+// the camera
+vec4 lamp_seen(vec3 position, vec3 axis, vec3 up) {
+	float distance_m = length(position);
+	vec3 to_camera = -position / max(distance_m, 0.001);
+	float above = elevation(to_camera, up) - elevation(axis, up);
+	vec3 seen = color;
+	if (two_colours) {
+		seen = mix(color_below, color, smoothstep(-colour_transition, colour_transition, above));
+	}
+	float light = exp(-extinction * distance_m);
+	if (beam.x > 0.0) {
+		vec3 flat_axis = axis - up * dot(axis, up);
+		vec3 flat_view = to_camera - up * dot(to_camera, up);
+		float turn = length(flat_axis) > 0.001 && length(flat_view) > 0.001
+				? degrees(acos(clamp(dot(normalize(flat_axis), normalize(flat_view)), -1.0, 1.0))) : 0.0;
+		vec2 off = vec2(turn, above) / beam;
+		light *= exp(-0.6931 * dot(off, off)) * smoothstep(-0.02, 0.02, dot(to_camera, axis));
+	}
+	if (flash.x > 0.0) {
+		float t = mod(flash_time - flash.z, flash.x);
+		light *= smoothstep(0.0, 0.03, t) * (1.0 - smoothstep(flash.y, flash.y + 0.06, t));
+	}
+	return vec4(seen, light);
+}
+)";
+/// The lamp itself, near by: dark glass that glows as lamp_seen says. CUSTOM0 = up.
+const char* const LIGHT_LAMP_SHADER = R"(
+uniform float energy = 4.0;
+varying vec4 v_seen;
+
+void vertex() {
+	mat3 m = mat3(MODELVIEW_MATRIX);
+	v_seen = lamp_seen((MODELVIEW_MATRIX * vec4(VERTEX, 1.0)).xyz, normalize(m * NORMAL), normalize(m * CUSTOM0.xyz));
+}
+
+void fragment() {
+	ALBEDO = vec3(0.04);
+	ROUGHNESS = 0.15;
+	EMISSION = v_seen.rgb * energy * max(v_seen.a, 0.0);
+}
+)";
+/// CUSTOM0 = up, NORMAL = the way the lens faces.
+const char* const LIGHT_SPRITE_SHADER = R"(
 // Brightness at reference_distance
 uniform float energy = 4.0;
+// The lamp's light compared with an ordinary one
+uniform float intensity = 1.0;
 // A lamp is drawn as a light point: at reference_distance it is reference_pixels wide at `energy`. The light it
 // sends to the screen falls as distance^-falloff (2 = inverse square; lower keeps far lights visible longer); the
 // point's size follows that light as light^size_exponent, between min_pixels and max_pixels, and its brightness
@@ -1262,6 +1409,7 @@ uniform sampler2D depth_texture : hint_depth_texture, filter_nearest;
 
 varying vec3 v_center;
 varying float v_brightness;
+varying vec3 v_color;
 varying float v_probe;
 
 void vertex() {
@@ -1271,13 +1419,19 @@ void vertex() {
 	// metres per pixel at the lamp
 	float mpp = 2.0 * depth / (p11 * VIEWPORT_SIZE.y);
 	float zoom = p11 * tan(radians(reference_fov) * 0.5);
-	float light = pow(reference_distance * zoom / depth, falloff);
+	mat3 m = mat3(MODELVIEW_MATRIX);
+	vec4 seen = lamp_seen(c.xyz, normalize(m * NORMAL), normalize(m * CUSTOM0.xyz));
+	v_color = seen.rgb;
+	float light = max(seen.a * intensity, 1.0e-6) * pow(reference_distance * zoom / depth, falloff);
 	float lamp_px = 2.0 * UV2.x * lamp_scale / mpp;
 	float size = max(clamp(reference_pixels * pow(light, size_exponent), min_pixels, max_pixels), lamp_px);
 	v_brightness = min(light * (reference_pixels * reference_pixels) / (size * size), max_brightness)
 			* (1.0 - smoothstep(fade_start, fade_end, depth / zoom));
 	v_center = c.xyz;
 	v_probe = max(UV2.x * 2.0, 1.5 * mpp);
+	if (PROJECTION_MATRIX[3][3] > 0.5) {
+		size = 0.0; // an orthogonal camera (maps, captures of the scene) has no distance to size a light point by
+	}
 	c.xy += (UV * 2.0 - 1.0) * (0.5 * size * mpp);
 	POSITION = PROJECTION_MATRIX * c;
 }
@@ -1305,7 +1459,7 @@ void fragment() {
 	vis = max(vis, clear_at(v_center + vec3(0.0, 2.0 * v_probe, 0.0), tol, PROJECTION_MATRIX, INV_PROJECTION_MATRIX));
 	vec2 p = UV * 2.0 - 1.0;
 	float glow = max(exp(-5.0 * dot(p, p)) - exp(-5.0), 0.0) / (1.0 - exp(-5.0));
-	ALBEDO = color * energy * glow * v_brightness * vis;
+	ALBEDO = v_color * energy * glow * v_brightness * vis;
 }
 )";
 
@@ -1314,8 +1468,28 @@ void fragment() {
 Ref<Shader> CesiumGDModelLoader::create_light_sprite_shader() {
 	Ref<Shader> shader;
 	shader.instantiate();
-	shader->set_code(LIGHT_SPRITE_SHADER);
+	shader->set_code(String(LIGHT_SPRITE_HEADER) + LIGHT_BEHAVIOUR + LIGHT_SPRITE_SHADER);
 	return shader;
+}
+
+Ref<Shader> CesiumGDModelLoader::create_light_lamp_shader() {
+	Ref<Shader> shader;
+	shader.instantiate();
+	shader->set_code(String(LIGHT_LAMP_HEADER) + LIGHT_BEHAVIOUR + LIGHT_LAMP_SHADER);
+	return shader;
+}
+
+void CesiumGDModelLoader::update_light_material(Material* material, const TileLightState& state) {
+	const double strength = material->get_meta("emissive_strength", 1.0);
+	const String group = material->get_meta("light_group", String());
+	const double energy = strength * state.energy_of(group.utf8().get_data(), material->get_meta("light_hours", 0));
+	if (StandardMaterial3D* standard = Object::cast_to<StandardMaterial3D>(material)) {
+		standard->set_emission_energy_multiplier(energy);
+	} else if (ShaderMaterial* shaded = Object::cast_to<ShaderMaterial>(material)) {
+		shaded->set_shader_parameter("energy", energy);
+		shaded->set_shader_parameter("flash_time", state.time);
+		shaded->set_shader_parameter("extinction", state.extinction);
+	}
 }
 
 namespace {
@@ -1365,13 +1539,11 @@ public:
 					m_textures[materialData.classImage].is_valid()) {
 				material->set_meta("landcover_class_texture", m_textures[materialData.classImage]);
 			}
+			if (!materialData.lightGroup.empty()) {
+				material->set_meta("light_group", String::utf8(materialData.lightGroup.c_str()));
+			}
 			if (materialData.light) {
-				// The glTF strength is kept, so the tileset can rescale it (Cesium3DTileset::set_light_emission_scale)
-				material->set_meta("emissive_strength", materialData.emissiveStrength);
-				material->set_emission_energy_multiplier(materialData.emissiveStrength * m_options.lightEmissionScale);
-				if (m_options.lightMaterials != nullptr) {
-					m_options.lightMaterials->push_back(material->get_instance_id());
-				}
+				keep_light(material, materialData);
 			}
 			if (materialData.litShare >= 0.0f) {
 				material->set_meta("lit_share", materialData.litShare);
@@ -1383,27 +1555,51 @@ public:
 		return material;
 	}
 
-	/// The light sprites' material for a light material: its emission colour and strength.
-	Ref<Material> light_sprite_material(int32_t materialIndex) {
-		const TileMaterialData materialData = materialIndex >= 0 && materialIndex < static_cast<int32_t>(m_data.materials.size())
+	/// The material of a light's sprites, or of its lamps when these behave: its emission colour and its behaviour.
+	Ref<Material> light_shader_material(int32_t materialIndex, bool sprite) {
+		const TileMaterialData data = materialIndex >= 0 && materialIndex < static_cast<int32_t>(m_data.materials.size())
 				? m_data.materials[materialIndex]
 				: TileMaterialData();
-		const std::string key = "light_sprite|" + material_key(materialData, false, false, false);
+		const std::string key = (sprite ? "light_sprite|" : "light_lamp|") + material_key(data, false, false, false);
 		Ref<ShaderMaterial> material = m_cache.acquire(key);
 		if (material.is_null()) {
 			material.instantiate();
-			material->set_shader(m_options.lightSpriteShader);
-			const Color colour = materialData.emissive != Color(0, 0, 0, 1) ? materialData.emissive : materialData.albedo;
+			material->set_shader(sprite ? m_options.lightSpriteShader : m_options.lightLampShader);
+			const Color colour = data.emissive != Color(0, 0, 0, 1) ? data.emissive : data.albedo;
 			material->set_shader_parameter("color", Color(colour.r, colour.g, colour.b));
-			material->set_meta("emissive_strength", materialData.emissiveStrength);
-			material->set_shader_parameter("energy", materialData.emissiveStrength * m_options.lightEmissionScale);
-			if (m_options.lightMaterials != nullptr) {
-				m_options.lightMaterials->push_back(material->get_instance_id());
+			material->set_shader_parameter("beam", data.lightBeam);
+			material->set_shader_parameter("two_colours", data.lightTwoColours);
+			material->set_shader_parameter("color_below", data.lightBelow);
+			material->set_shader_parameter("flash", data.lightFlash);
+			if (sprite) {
+				material->set_shader_parameter("intensity", data.lightIntensity);
 			}
+			if (!data.surfaceMaterial.empty()) {
+				material->set_meta("surface_material", String::utf8(data.surfaceMaterial.c_str()));
+			}
+			if (!data.lightGroup.empty()) {
+				material->set_meta("light_group", String::utf8(data.lightGroup.c_str()));
+			}
+			keep_light(material, data);
 			m_cache.insert(key, material);
 		}
 		m_keys.push_back(key);
 		return material;
+	}
+
+	/// The glTF strength is kept as meta, so the tileset can change the energy of the lights that are loaded.
+	void keep_light(const Ref<Material>& material, const TileMaterialData& data) {
+		material->set_meta("emissive_strength", data.emissiveStrength);
+		if (data.lightHours != 0) {
+			material->set_meta("light_hours", data.lightHours);
+		}
+		if (data.lightFlash.x > 0.0f) {
+			material->set_meta("light_flash", data.lightFlash);
+		}
+		CesiumGDModelLoader::update_light_material(material.ptr(), m_options.lightState != nullptr ? *m_options.lightState : TileLightState());
+		if (m_options.lightMaterials != nullptr) {
+			m_options.lightMaterials->push_back(material->get_instance_id());
+		}
 	}
 
 	std::string material_key(const TileMaterialData& m, bool hasColors, bool normalMap, bool forceUnshaded) const {
@@ -1425,6 +1621,14 @@ public:
 		append(image_identity(m.emissiveImage));
 		append(m.emissiveStrength);
 		append(m.light);
+		append(m.lightBeam);
+		append(m.lightTwoColours);
+		append(m.lightBelow);
+		append(m.lightFlash);
+		append(m.lightIntensity);
+		append(m.lightHours);
+		append(m.lightGroup.size());
+		key.append(m.lightGroup);
 		append(m.litShare);
 		append(m.unlit);
 		append(m.alphaMode);
@@ -1495,7 +1699,15 @@ Array surface_arrays(const TileSurfaceData& surface) {
 	if (surface.hasColors) {
 		arrays[Mesh::ARRAY_COLOR] = surface.colors;
 	}
+	if (!surface.ups.is_empty()) {
+		arrays[Mesh::ARRAY_CUSTOM0] = surface.ups;
+	}
 	return arrays;
+}
+
+/// The format flags surface_arrays needs.
+BitField<Mesh::ArrayFormat> surface_format(const TileSurfaceData& surface) {
+	return surface.ups.is_empty() ? 0 : Mesh::ARRAY_CUSTOM_RGB_FLOAT << Mesh::ARRAY_FORMAT_CUSTOM0_SHIFT;
 }
 
 } // namespace
@@ -1526,9 +1738,10 @@ std::vector<Ref<ArrayMesh>> CesiumGDModelLoader::create_tile_meshes(const TileBu
 			mesh.instantiate();
 			meshes.push_back(mesh);
 		}
-		mesh->add_surface_from_arrays(surface.primitiveType, surface_arrays(surface));
-		mesh->surface_set_material(mesh->get_surface_count() - 1, surface.lightSprites
-						? shared.light_sprite_material(surface.materialIndex)
+		mesh->add_surface_from_arrays(surface.primitiveType, surface_arrays(surface), TypedArray<Array>(), Dictionary(), surface_format(surface));
+		// (ups: the sprites, and the lamps that behave)
+		mesh->surface_set_material(mesh->get_surface_count() - 1, !surface.ups.is_empty()
+						? shared.light_shader_material(surface.materialIndex, surface.lightSprites)
 						: shared.material(surface.materialIndex, surface.hasColors, surface.hasNormals, surface.hasTangents, surface.primitiveType));
 	}
 	return meshes;
