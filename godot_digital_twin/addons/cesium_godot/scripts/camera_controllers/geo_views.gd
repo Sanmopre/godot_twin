@@ -18,6 +18,8 @@ extends Node
 const GROUP := &"geo_cameras"
 ## Nodes with a `place_on_origin()` method, called after the origin moved, before the cameras.
 const PLACERS := &"geo_placers"
+## Nodes with a `tile_views()` method: {tileset: [Camera3D, ...]}, cameras that only choose tiles.
+const TILE_VIEWS := &"geo_tile_views"
 
 static var _instance: GeoViews
 static var _warned_origin := false
@@ -82,6 +84,12 @@ static func update(tree: SceneTree) -> void:
 			if not by_tileset.has(tileset):
 				by_tileset[tileset] = []
 			by_tileset[tileset].append(cam)
+	# Cameras that draw nothing but need the tiles they see (BouncedLight: the surroundings, also behind the camera)
+	for node in tree.get_nodes_in_group(TILE_VIEWS):
+		var views: Dictionary = node.tile_views()
+		for tileset in views:
+			if by_tileset.has(tileset):
+				by_tileset[tileset].append_array(views[tileset])
 	# The tilesets of single buildings (TileBuildings) go with the tileset they belong to
 	for companion in tree.get_nodes_in_group(TileBuildings.COMPANIONS):
 		var of = companion.get_meta(&"companion_of", null)

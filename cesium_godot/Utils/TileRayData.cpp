@@ -33,7 +33,7 @@ std::shared_ptr<const TileRayData> TileRayData::build(const std::vector<TileSurf
 		const int32_t k = drawn++;
 		data->m_surfaceUv.push_back(surface.rayUv);
 		data->m_materials.push_back(surface.surfaceMaterial);
-		if (surface.primitiveType != Mesh::PRIMITIVE_TRIANGLES) {
+		if (surface.primitiveType != Mesh::PRIMITIVE_TRIANGLES || surface.shadowOnly) {
 			continue;
 		}
 		const uint32_t base = static_cast<uint32_t>(data->m_vertices.size());

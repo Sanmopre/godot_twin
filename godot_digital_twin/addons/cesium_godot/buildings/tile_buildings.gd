@@ -121,6 +121,17 @@ static func ref_of_hit(hit: Dictionary) -> String:
 	return str((hit.get("feature", {}) as Dictionary).get("ref", ""))
 
 
+## Whether a node belongs to a tileset, or to the tileset of the state of one of its buildings: for whoever changes the materials
+## of a tileset (light, sensors).
+static func is_part_of(of: Node, node: Node) -> bool:
+	if of.is_ancestor_of(node):
+		return true
+	var parent := node.get_parent()
+	while parent != null and not parent is Cesium3DTileset:
+		parent = parent.get_parent()
+	return parent != null and parent.get_meta(&"companion_of", null) == of
+
+
 # --- States -----------------------------------------------------------------------------------------------------------
 
 func get_state(ref: String) -> String:
@@ -204,6 +215,9 @@ func _process(_delta: float) -> void:
 			companion_added.emit(c.next)
 		_changes.erase(ref)
 		state_shown.emit(ref, c.state)
+		for node in get_tree().get_nodes_in_group(GeoViews.TILE_VIEWS): # BouncedLight: the light around has changed
+			if node.has_method(&"refresh"):
+				node.call(&"refresh")
 
 
 func _has_tiles(companion: Cesium3DTileset) -> bool:

@@ -6,6 +6,7 @@
 #if defined(CESIUM_GD_EXT)
 #include <godot_cpp/classes/mesh.hpp>
 #include <godot_cpp/classes/array_mesh.hpp>
+#include <godot_cpp/classes/geometry_instance3d.hpp>
 #include "godot_cpp/classes/standard_material3d.hpp"
 #include <godot_cpp/templates/vector.hpp>
 using namespace godot;
@@ -14,6 +15,7 @@ namespace godot {
 	class MeshInstance;
 }
 #elif defined(CESIUM_GD_MODULE)
+#include <scene/3d/visual_instance_3d.h>
 #include <scene/resources/mesh.h>
 class MeshInstance3D;
 #endif
@@ -84,6 +86,9 @@ struct TileSurfaceData {
 	bool rayUv = false;
 	/// TileMaterialData::surfaceMaterial of its material.
 	std::string surfaceMaterial;
+	/// glTF material extras.shadow_only: drawn into the shadow maps and nowhere else, and no part of the ray and collision
+	/// data. It stands in for surfaces with extras.shadow_stand_in, which then cast no shadow of their own.
+	bool shadowOnly = false;
 };
 
 /// Material parameters extracted from glTF (plain data, no GPU resources).
@@ -106,6 +111,7 @@ struct TileMaterialData {
 	float alphaCutoff = 0.5f;
 	bool doubleSided = false;
 	bool rayOnly = false; // glTF material extras.ray_only == true (see TileSurfaceData::rayOnly)
+	bool shadowOnly = false; // glTF material extras.shadow_only == true (see TileSurfaceData::shadowOnly)
 	bool water = false; // glTF material extras.water == true
 	/// glTF material extras.cast_shadows (default true; false for water). Flat surfaces draped on the
 	/// terrain (roads, water) gain nothing from casting shadows and cost a draw per shadow cascade.
@@ -230,19 +236,21 @@ public:
 	/// Whether two sets of hidden features differ for a tile with these features.
 	static bool hides_differently(const TileFeatures& features, const HiddenFeatures* a, const HiddenFeatures* b);
 
-	/// False when every surface of the tile mesh opts out of casting shadows (TileMaterialData::castShadows).
+	/// How the tile meshes cast shadows: off when every drawn surface opts out (TileMaterialData::castShadows). Meshes of
+	/// shadow-only surfaces have their own setting, see create_tile_meshes.
 	static bool tile_mesh_casts_shadows(const TileBuildData& data);
 
 	/// Main thread: creates the GPU resources. Godot meshes hold at most 256
 	/// surfaces, so big tiles produce several meshes. Textures and materials come
 	/// from (and are added to) the cache; every cache key used is appended to
 	/// acquiredKeys, and must be released when the tile is freed.
-	static std::vector<Ref<ArrayMesh>> create_tile_meshes(const TileBuildData& data, const TileMaterialOptions& options, TileResourceCache& cache, std::vector<std::string>& acquiredKeys);
+	/// The meshes of shadow-only surfaces come last; shadowOnly (optional) gets, per mesh, whether it is one.
+	static std::vector<Ref<ArrayMesh>> create_tile_meshes(const TileBuildData& data, const TileMaterialOptions& options, TileResourceCache& cache, std::vector<std::string>& acquiredKeys, std::vector<bool>* shadowOnly = nullptr);
 
 	/// Main thread: one MultiMesh per instance cell (and surface, with splitPrototypes), sharing the prototype meshes
 	/// (cached across tiles like the textures and materials).
-	/// castShadows (optional) gets, per multimesh, whether its prototype casts shadows (see TileMaterialData::castShadows).
-	static std::vector<Ref<MultiMesh>> create_instanced_multimeshes(const TileBuildData& data, const TileMaterialOptions& options, TileResourceCache& cache, std::vector<std::string>& acquiredKeys, std::vector<bool>* castShadows = nullptr);
+	/// castShadows (optional) gets, per multimesh, how its prototype casts shadows (see TileMaterialData::castShadows and shadowOnly).
+	static std::vector<Ref<MultiMesh>> create_instanced_multimeshes(const TileBuildData& data, const TileMaterialOptions& options, TileResourceCache& cache, std::vector<std::string>& acquiredKeys, std::vector<GeometryInstance3D::ShadowCastingSetting>* castShadows = nullptr);
 
 	static glm::dmat4 apply_rtc_center(const CesiumGltf::Model& gltf, const glm::dmat4x4& rootTransform);
 

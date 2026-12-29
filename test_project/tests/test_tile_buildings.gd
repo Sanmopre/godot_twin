@@ -84,6 +84,9 @@ func _run() -> void:
 	_check(buildings.set_state("a", "gone") != "" and buildings.set_state("x", "collapsed") != "", "unknown states and buildings are refused")
 	_check(buildings.set_state("b", "collapsed") != "", "a building without other states too")
 	var shown := []
+	var light := LightStandIn.new()
+	light.add_to_group(GeoViews.TILE_VIEWS)
+	root.add_child(light)
 	buildings.state_shown.connect(func(ref: String, state: String): shown.append([ref, state]))
 	_check(buildings.set_state("a", "collapsed") == "", "building a collapses")
 	_check(TileBuildings.ref_of_hit(_down(-20.0)) == "a" and absf(_height(_down(-20.0)) - 6.0) < 0.2, "it stands until the other state has loaded")
@@ -93,6 +96,9 @@ func _run() -> void:
 	_check(TileBuildings.ref_of_hit(_down(20.0)) == "b", "the other one still stands")
 	var companions := get_nodes_in_group(TileBuildings.COMPANIONS)
 	_check(companions.size() == 1 and companions[0].visible, "one tileset of a state is there")
+	var its_mesh: Array[Node] = companions[0].find_children("*", "MeshInstance3D", true, false) if companions.size() == 1 else []
+	_check(not its_mesh.is_empty() and TileBuildings.is_part_of(_tileset, its_mesh[0]), "its meshes count as the tileset's (for the light)")
+	_check(light.refreshes == 1, "the light around it is worked out again")
 	var rubble := _down(-20.0, companions[0]) if companions.size() == 1 else {}
 	_check(TileBuildings.ref_of_hit(rubble) == "a" and absf(_height(rubble) - 2.0) < 0.2, "a heap 2 m high in its place (%.2f m)" % _height(rubble))
 	_check(buildings.get_state("a") == "collapsed" and buildings.get_changed() == {"a": "collapsed"}, "its state is known")
@@ -249,3 +255,14 @@ func _write(file: String, content: Dictionary) -> void:
 	var f := FileAccess.open(FOLDER + "/" + file, FileAccess.WRITE)
 	f.store_string(JSON.stringify(content, "", true, true))
 	f.close()
+
+
+## In the place of BouncedLight, which needs a RenderingDevice.
+class LightStandIn extends Node:
+	var refreshes := 0
+
+	func refresh() -> void:
+		refreshes += 1
+
+	func tile_views() -> Dictionary:
+		return {}
