@@ -120,10 +120,11 @@ void* GodotPrepareRenderResources::prepareInMainThread(Tile& tile, void* pLoadTh
 	materialOptions.splitPrototypes = this->m_tileset->get_lod_fade_seconds() > 0.0;
 	materialOptions.lightSpriteShader = this->m_tileset->light_sprite_shader();
 	auto t = std::chrono::steady_clock::now();
-	std::vector<Ref<ArrayMesh>> meshes = CesiumGDModelLoader::create_tile_meshes(*data, materialOptions, this->m_cache, resources->cacheKeys);
+	std::vector<bool> shadowOnly;
+	std::vector<Ref<ArrayMesh>> meshes = CesiumGDModelLoader::create_tile_meshes(*data, materialOptions, this->m_cache, resources->cacheKeys, &shadowOnly);
 	report.meshMs = ms_since(t);
 	t = std::chrono::steady_clock::now();
-	std::vector<bool> multimeshShadows;
+	std::vector<GeometryInstance3D::ShadowCastingSetting> multimeshShadows;
 	std::vector<Ref<MultiMesh>> multimeshes = CesiumGDModelLoader::create_instanced_multimeshes(*data, materialOptions, this->m_cache, resources->cacheKeys, &multimeshShadows);
 	report.multimeshMs = ms_since(t);
 	if (meshes.empty() && multimeshes.empty()) {
@@ -136,18 +137,20 @@ void* GodotPrepareRenderResources::prepareInMainThread(Tile& tile, void* pLoadTh
 	// A tile with only instanced content keeps a null mesh
 	Cesium3DTile* instance = memnew(Cesium3DTile);
 	instance->set_tileset_no_reparent(this->m_tileset);
-	if (!meshes.empty()) {
+	// (a tile whose drawn content is all instanced can still have a mesh for shadows: a child then, like further meshes)
+	const size_t firstChild = !meshes.empty() && !shadowOnly[0] ? 1 : 0;
+	if (firstChild == 1) {
 		instance->set_mesh(meshes[0]);
 	}
 	const GeometryInstance3D::ShadowCastingSetting shadows = CesiumGDModelLoader::tile_mesh_casts_shadows(*data)
 			? GeometryInstance3D::SHADOW_CASTING_SETTING_ON
 			: GeometryInstance3D::SHADOW_CASTING_SETTING_OFF;
 	instance->set_cast_shadows_setting(shadows);
-	for (size_t i = 1; i < meshes.size(); ++i) {
-		// Tiles with more than 256 surfaces
+	for (size_t i = firstChild; i < meshes.size(); ++i) {
+		// Tiles with more than 256 surfaces, and the stand-ins that cast the shadows of detailed surfaces
 		MeshInstance3D* extra = memnew(MeshInstance3D);
 		extra->set_mesh(meshes[i]);
-		extra->set_cast_shadows_setting(shadows);
+		extra->set_cast_shadows_setting(shadowOnly[i] ? GeometryInstance3D::SHADOW_CASTING_SETTING_SHADOWS_ONLY : shadows);
 		instance->add_child(extra);
 	}
 
@@ -173,9 +176,7 @@ void* GodotPrepareRenderResources::prepareInMainThread(Tile& tile, void* pLoadTh
 		for (size_t i = 0; i < multimeshes.size(); ++i) {
 			MultiMeshInstance3D* batch = memnew(MultiMeshInstance3D);
 			batch->set_multimesh(multimeshes[i]);
-			if (i < multimeshShadows.size() && !multimeshShadows[i]) {
-				batch->set_cast_shadows_setting(GeometryInstance3D::SHADOW_CASTING_SETTING_OFF);
-			}
+			batch->set_cast_shadows_setting(multimeshShadows[i]);
 			batches->add_child(batch);
 		}
 	}
