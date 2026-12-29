@@ -13,7 +13,7 @@ A Godot 4.7 GDExtension and addon for building digital twins of real places: str
 - **Volumetric clouds.** Up to three cloud layers (cumulus, stratocumulus, stratus; FEW to OVC) and a cirrus sheet, lit by the sun, moon and sky, drifting with the wind, casting shadows on the ground.
 - **Visibility and fog.** Meteorological visibility (haze) and a ground fog layer with base and top, in the sky, the aerial perspective and the clouds alike.
 - **Night lights.** Street lamps of the tiler's furniture layer glow and light the street near the camera, building windows light up by the local time of day, the city's light glows on the fog and clouds.
-- **Ocean.** FFT wind waves and whitecaps on the sea, waves breaking on the coast, sea state from the wind.
+- **Ocean.** FFT wind waves and whitecaps on the sea, surf on the beaches, sea state from the wind.
 - **Weather.** Rain, hail and snow particles around every camera, driven by the Atmosphere's Weather group.
 - **Airport lights.** Light materials glow (KHR_materials_emissive_strength) and each lamp gets a sprite that keeps
   its size and brightness with distance, so runway rows stay visible as points.
@@ -84,6 +84,7 @@ godot --headless --path . --script res://tests/test_night_lamps.gd  # street lam
 godot --headless --path . --script res://tests/test_flood_lights.gd  # floodlights of an apron
 godot --headless --path . --script res://tests/test_packed_pieces.gd  # pieces shared by tiles, in packed files
 godot --headless --path . --script res://tests/test_tile_buildings.gd  # which building a ray hits, damaged buildings
+godot --headless --path . --script res://tests/test_beach_map.gd  # reading the sand from a terrain tile
 godot --headless --path . --script res://tests/test_shadow_stand_in.gd  # simple trees cast the shadows of detailed ones
 godot --headless --path . --script res://tests/test_eye_adaptation.gd  # brightness does not flicker with slow frames
 godot --path . res://scenes/multiview_demo.tscn                     # multi-view demo
@@ -362,16 +363,17 @@ by its middle. Runway and warning lights follow their groups only.
 
 Everything is in physical units times the Atmosphere's exposure: invisible by day, in proportion to the moonlight at night.
 
-## Ocean (sea and shore waves)
+## Ocean (sea and surf)
 
-`addons/cesium_godot/water/ocean/` draws the sea of a [tiler](https://github.com/Sanmopre/spain_tileset_generator) water layer (sea bodies tagged `osm_id = "coastline"` in the tile metadata) with FFT ocean waves and shore waves; rivers and lakes keep the tileset's `water_material`. Needs the Forward+ or Mobile renderer.
+`addons/cesium_godot/water/ocean/` draws the sea of a [tiler](https://github.com/Sanmopre/spain_tileset_generator) water layer (sea bodies tagged `osm_id = "coastline"` in the tile metadata) with FFT ocean waves and surf on the beaches; rivers and lakes keep the tileset's `water_material`. Needs the Forward+ or Mobile renderer.
 
 Add an **Ocean** node and set its `tileset`, `georeference` and (optionally) `atmosphere`. It:
 
 - gives each sea tile `ocean_material.tres` as it loads;
 - runs a GPU wave generator (`fft/`, from [GodotOceanWaves](https://github.com/2Retr0/GodotOceanWaves) by 2Retr0, MIT, see `fft/LICENSE`): four cascades (1500, 250, 67 and 17 m) of a JONSWAP/TMA spectrum, sampled by the tile UV (metres east/north). The sea triangles are coarse, so the waves shade the surface (normals, foam) instead of moving it. Each cascade fades out where it gets finer than a pixel and becomes surface roughness, so the sea does not sparkle from altitude;
 - sets the sea state from `sea_wind` (m/s: 5 slight, 10 moderate, 15 rough, 20+ very rough; default 12), or the Atmosphere's wind when stronger, which also gives the direction;
-- adds a **ShoreField** that finds the coastline (open edges of the sea tiles; a ray through the terrain just outside tells the coast from a cut between tiles, so it needs `create_physics_meshes`) and turns it, by jump flooding, into the distance to the coast in an 8 km square around the camera. The shader rolls wave fronts towards the coast there, breaks them into foam and ends them in a swash line. Coast next to land that is not loaded yet (out of view) gets its shore waves once it loads.
+- adds a **ShoreField** that finds the coastline (open edges of the sea tiles; a ray through the terrain just outside tells the coast from a cut between tiles) and which of it is **beach**: sand (`beach_classes`) in the land-cover map of the terrain just inside the edge, with nothing built on it. Jump flooding turns both into distances in an 8 km square around the camera, and rays over the water give the share of the open sea's waves that arrives at each beach (none in a harbour or behind a mole). Needs `build_ray_data` (with `create_physics_meshes` alone it finds the coast but no beaches);
+- draws **surf** on those beaches, and nowhere else. The fronts slow down and close up as the water gets shallow, each wave is a different height along its crest and breaks where that is ~0.8 of the depth, so the white water starts in patches; it leaves foam that dissolves into a torn net, and runs up and down over wet sand. Near the camera the wave mesh rises with it. Material parameters: `surf_period`, `surf_height` (calm and rough sea), `beach_slope` (a flatter beach breaks the waves farther out), `surf_width`, `swash_width`, `wet_sand_color`, `shallow_color`;
 - adds a **WakeField**: ships' wakes. `add_wake(node, length, beam)` follows a node (its −Z is the bow) and records its track fixed to the Earth; the field draws, in a 12 km square around the camera, the white churned water behind the stern (foam for a minute or two, then a smooth, lighter slick that widens and lasts ~10 minutes) and the Kelvin arms from the bow. `release_wake(id)` when the ship goes: its wake stays and fades. A jump (the node placed elsewhere at once) ends the track and starts a new one.
 
 The ocean material carries the meta `water = true`, for tools that classify surfaces (e.g. terrain height queries).
