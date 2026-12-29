@@ -83,6 +83,9 @@ TileBuildOptions GodotPrepareRenderResources::build_options() const
 	options.rayData = this->m_tileset->get_build_ray_data();
 	options.lightSprites = this->m_tileset->get_light_sprites();
 	options.hidden = this->m_tileset->hidden_features();
+	options.shadowShapes = this->m_tileset->get_shadow_shapes();
+	options.instanceLevels = this->m_tileset->get_instance_levels();
+	options.detailCache = &this->m_details;
 	return options;
 }
 

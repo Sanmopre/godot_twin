@@ -718,6 +718,26 @@ double Cesium3DTileset::get_instancing_cell_size() const
 	return this->m_instancingCellSize;
 }
 
+void Cesium3DTileset::set_shadow_shapes(bool enabled)
+{
+	this->m_shadowShapes = enabled;
+}
+
+bool Cesium3DTileset::get_shadow_shapes() const
+{
+	return this->m_shadowShapes;
+}
+
+void Cesium3DTileset::set_instance_levels(bool enabled)
+{
+	this->m_instanceLevels = enabled;
+}
+
+bool Cesium3DTileset::get_instance_levels() const
+{
+	return this->m_instanceLevels;
+}
+
 void Cesium3DTileset::set_water_material(const Ref<Material>& material)
 {
 	this->m_waterMaterial = material;
@@ -1356,6 +1376,14 @@ void Cesium3DTileset::_bind_methods()
 	ClassDB::bind_method(D_METHOD("set_instancing_cell_size", "size"), &Cesium3DTileset::set_instancing_cell_size);
 	ClassDB::bind_method(D_METHOD("get_instancing_cell_size"), &Cesium3DTileset::get_instancing_cell_size);
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "instancing_cell_size", PROPERTY_HINT_RANGE, "0,1000,1,or_greater,suffix:m"), "set_instancing_cell_size", "get_instancing_cell_size");
+
+	ClassDB::bind_method(D_METHOD("set_shadow_shapes", "enabled"), &Cesium3DTileset::set_shadow_shapes);
+	ClassDB::bind_method(D_METHOD("get_shadow_shapes"), &Cesium3DTileset::get_shadow_shapes);
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "shadow_shapes"), "set_shadow_shapes", "get_shadow_shapes");
+
+	ClassDB::bind_method(D_METHOD("set_instance_levels", "enabled"), &Cesium3DTileset::set_instance_levels);
+	ClassDB::bind_method(D_METHOD("get_instance_levels"), &Cesium3DTileset::get_instance_levels);
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "instance_levels"), "set_instance_levels", "get_instance_levels");
 
 	ClassDB::bind_method(D_METHOD("set_water_material", "material"), &Cesium3DTileset::set_water_material);
 	ClassDB::bind_method(D_METHOD("get_water_material"), &Cesium3DTileset::get_water_material);

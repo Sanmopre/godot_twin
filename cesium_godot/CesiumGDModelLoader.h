@@ -93,6 +93,13 @@ struct TileSurfaceData {
 	/// glTF material extras.shadow_only: drawn into the shadow maps and nowhere else, and no part of the ray and collision
 	/// data. It stands in for surfaces with extras.shadow_stand_in, which then cast no shadow of their own.
 	bool shadowOnly = false;
+	/// Coarser index lists over the same vertices, finest first, with the size (m) of what each leaves out: Godot draws the
+	/// coarsest whose error is less than a pixel (mesh LOD). See TileDetail.
+	struct Level {
+		float error;
+		PackedInt32Array indices;
+	};
+	std::vector<Level> levels;
 };
 
 /// Material parameters extracted from glTF (plain data, no GPU resources).
@@ -183,6 +190,8 @@ struct PrototypeData {
 	std::string key;
 	std::vector<TileSurfaceData> surfaces; // materialIndex refers to TileBuildData::materials
 	AABB aabb; // local bounds
+	/// Its opaque surfaces cast no shadow of their own: shadow-only surfaces do (TileDetail::add_shapes).
+	bool shadowShapes = false;
 };
 
 /// The instances of one prototype that fall in one square cell of the tile. One
@@ -202,7 +211,9 @@ struct TileBuildData {
 	/// ECEF position the vertices are relative to (vertices use ECEF axes).
 	glm::dvec3 anchorEcef{ 0.0 };
 	std::vector<TileSurfaceData> surfaces;
-	std::vector<TileMaterialData> materials; // indexed like the glTF materials
+	std::vector<TileMaterialData> materials; // indexed like the glTF materials, then those of the shadow shapes
+	/// The drawn surfaces cast no shadow of their own: shadow-only surfaces do (TileDetail::add_shapes).
+	bool shadowShapes = false;
 	/// Indexed like the glTF images (null if unused). Also null when the image
 	/// already had a shared texture when the tile was built.
 	std::vector<Ref<Image>> images;
@@ -226,6 +237,8 @@ struct TileBuildData {
 	std::shared_ptr<const HiddenFeatures> hidden;
 };
 
+class TileDetailCache;
+
 struct TileBuildOptions {
 	/// Draw EXT_mesh_gpu_instancing with MultiMesh (false: bake every instance into
 	/// the tile mesh, as before).
@@ -244,6 +257,12 @@ struct TileBuildOptions {
 	bool lightSprites = false;
 	/// The features to leave out (null = none).
 	std::shared_ptr<const HiddenFeatures> hidden;
+	/// Shadows are cast by merged and simplified shapes instead of the drawn surfaces (TileDetail::make_shapes).
+	bool shadowShapes = false;
+	/// Coarser levels for the instanced models (TileDetail::make_levels).
+	bool instanceLevels = false;
+	/// Keeps the detail of the instanced models for the other tiles they are in (null: made for each tile).
+	TileDetailCache* detailCache = nullptr;
 };
 
 class CesiumGDModelLoader {

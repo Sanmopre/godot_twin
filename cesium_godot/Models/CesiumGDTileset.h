@@ -159,6 +159,14 @@ public:
 
 	void set_instancing_cell_size(double size);
 	double get_instancing_cell_size() const;
+	/// Shadows are cast by merged, simplified copies of the opaque geometry (off by at most 3 cm close by, and by less than
+	/// a pixel in the distance) instead of by each drawn surface: far fewer triangles and draws (tiles loaded after a change).
+	void set_shadow_shapes(bool enabled);
+	bool get_shadow_shapes() const;
+	/// Detailed instanced models get coarser levels (Godot's mesh LODs), used where they are off by less than half a pixel
+	/// (tiles loaded after a change).
+	void set_instance_levels(bool enabled);
+	bool get_instance_levels() const;
 
 	/// Material for surfaces whose glTF material has extras.water == true. Applies to
 	/// tiles loaded after the change.
@@ -311,6 +319,8 @@ private:
 	std::atomic<int32_t> m_instancingMode{ INSTANCING_MULTIMESH };
 
 	std::atomic<double> m_instancingCellSize{ 0.0 };
+	std::atomic<bool> m_shadowShapes{ true };
+	std::atomic<bool> m_instanceLevels{ true };
 
 	Ref<Material> m_waterMaterial;
 	TileLightState m_lightState;

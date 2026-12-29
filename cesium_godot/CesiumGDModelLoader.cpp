@@ -32,6 +32,7 @@ using namespace godot;
 
 #include <CesiumGltfReader/GltfReader.h>
 #include "Utils/CesiumGDTextureLoader.h"
+#include "Utils/TileDetail.h"
 #include "Utils/TileResourceCache.h"
 #include "CesiumGeospatial/Ellipsoid.h"
 #include "CesiumGltf/ExtensionCesiumRTC.h"
@@ -1137,6 +1138,37 @@ AABB surfaces_aabb(const std::vector<TileSurfaceData>& surfaces) {
 	return aabb;
 }
 
+/// The shadow shapes and the coarser levels of an instanced model.
+void add_detail(PrototypeData& prototype, std::vector<TileMaterialData>& materials, const TileBuildOptions& options) {
+	if (!options.shadowShapes && !options.instanceLevels) {
+		return;
+	}
+	const auto make = [&] {
+		TileDetail detail;
+		if (options.shadowShapes) {
+			detail.shapes = TileDetail::make_shapes(prototype.surfaces, materials);
+		}
+		if (options.instanceLevels) {
+			detail.levels = TileDetail::make_levels(prototype.surfaces, materials);
+		}
+		return detail;
+	};
+	// Which surfaces cast shadows, and how, is not part of the model's own key
+	std::string key = prototype.key + (options.shadowShapes ? "|shapes" : "") + (options.instanceLevels ? "|levels" : "");
+	for (const TileSurfaceData& surface : prototype.surfaces) {
+		key += "|" + std::to_string(surface.indices.size());
+		if (surface.materialIndex >= 0) {
+			const TileMaterialData& m = materials[surface.materialIndex];
+			key += "a" + std::to_string(m.alphaMode) + (m.castShadows ? "c" : "") + (m.shadowOnly ? "o" : "") + (m.doubleSided || m.behaves() ? "d" : "") + (m.light ? "l" : "");
+		}
+	}
+	const std::shared_ptr<const TileDetail> detail = options.detailCache != nullptr ? options.detailCache->get(key, make) : std::make_shared<const TileDetail>(make());
+	for (size_t i = 0; i < detail->levels.size() && i < prototype.surfaces.size(); ++i) {
+		prototype.surfaces[i].levels = detail->levels[i];
+	}
+	prototype.shadowShapes = TileDetail::add_shapes(detail->shapes, prototype.surfaces, materials);
+}
+
 /// One glTF node drawn with EXT_mesh_gpu_instancing.
 struct InstancedNode {
 	const CesiumGltf::Mesh* mesh;
@@ -1415,6 +1447,9 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 	if (options.lightSprites) {
 		add_light_sprites(data->materials, data->anchorEcef, data->surfaces);
 	}
+	if (options.shadowShapes) {
+		data->shadowShapes = TileDetail::add_shapes(TileDetail::make_shapes(data->surfaces, data->materials), data->surfaces, data->materials);
+	}
 	// The surfaces that are only for shadows, then those only for rays go last: a ray hit names the drawn surface by its number
 	std::stable_sort(data->surfaces.begin(), data->surfaces.end(), [](const TileSurfaceData& a, const TileSurfaceData& b) {
 		return (a.rayOnly ? 2 : a.shadowOnly ? 1 : 0) < (b.rayOnly ? 2 : b.shadowOnly ? 1 : 0);
@@ -1479,6 +1514,7 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 			prototype.key = geometry_hash_key(prototype.surfaces);
 		}
 		prototype.aabb = surfaces_aabb(prototype.surfaces);
+		add_detail(prototype, data->materials, options);
 		prototypeOf[n.mesh] = static_cast<int32_t>(data->prototypes.size());
 		data->prototypes.push_back(std::move(prototype));
 	}
@@ -1946,6 +1982,15 @@ Array surface_arrays(const TileSurfaceData& surface) {
 	return arrays;
 }
 
+/// Godot's mesh LODs: {error (m): indices}.
+Dictionary surface_levels(const TileSurfaceData& surface) {
+	Dictionary levels;
+	for (const TileSurfaceData::Level& level : surface.levels) {
+		levels[level.error] = level.indices;
+	}
+	return levels;
+}
+
 /// The format flags surface_arrays needs.
 BitField<Mesh::ArrayFormat> surface_format(const TileSurfaceData& surface) {
 	return surface.ups.is_empty() ? 0 : Mesh::ARRAY_CUSTOM_RGB_FLOAT << Mesh::ARRAY_FORMAT_CUSTOM0_SHIFT;
@@ -1961,6 +2006,9 @@ bool CesiumGDModelLoader::hides_differently(const TileFeatures& features, const 
 }
 
 bool CesiumGDModelLoader::tile_mesh_casts_shadows(const TileBuildData& data) {
+	if (data.shadowShapes) {
+		return false;
+	}
 	for (const TileSurfaceData& surface : data.surfaces) {
 		if (surface.rayOnly || surface.shadowOnly) {
 			continue;
@@ -1991,7 +2039,7 @@ std::vector<Ref<ArrayMesh>> CesiumGDModelLoader::create_tile_meshes(const TileBu
 				shadowOnly->push_back(meshOfShadows);
 			}
 		}
-		mesh->add_surface_from_arrays(surface.primitiveType, surface_arrays(surface), TypedArray<Array>(), Dictionary(), surface_format(surface));
+		mesh->add_surface_from_arrays(surface.primitiveType, surface_arrays(surface), TypedArray<Array>(), surface_levels(surface), surface_format(surface));
 		// (ups: the sprites, and the lamps that behave)
 		mesh->surface_set_material(mesh->get_surface_count() - 1, !surface.ups.is_empty()
 						? shared.light_shader_material(surface.materialIndex, surface.lightSprites)
@@ -2028,12 +2076,14 @@ std::vector<Ref<MultiMesh>> CesiumGDModelLoader::create_instanced_multimeshes(co
 			return mi >= 0 && mi < static_cast<int32_t>(data.materials.size()) && data.materials[mi].surfaceMaterial == "light";
 		});
 		const bool split = options.splitPrototypes && !lamp;
-		const size_t perMesh = split ? 1 : std::max<size_t>(surfaces.size(), 1);
-		for (size_t first = 0; first < surfaces.size(); first += perMesh) {
-			const std::vector<const TileSurfaceData*> group(surfaces.begin() + first, surfaces.begin() + std::min(first + perMesh, surfaces.size()));
+		// Its shadow shapes come after the drawn surfaces, and are never in the same mesh: they are only for the shadow maps
+		const size_t drawn = std::find_if(surfaces.begin(), surfaces.end(), [&](const TileSurfaceData* s) { return prototype.shadowShapes && s->shadowOnly; }) - surfaces.begin();
+		for (size_t first = 0, end = 0; first < surfaces.size(); first = end) {
+			end = split ? first + 1 : first < drawn ? drawn : surfaces.size();
+			const std::vector<const TileSurfaceData*> group(surfaces.begin() + first, surfaces.begin() + end);
 			std::vector<Ref<Material>> materials;
 			std::string key = "proto:" + prototype.key;
-			if (split) {
+			if (split || first > 0) {
 				key += "#" + std::to_string(first);
 			}
 			bool casts = false;
@@ -2041,8 +2091,8 @@ std::vector<Ref<MultiMesh>> CesiumGDModelLoader::create_instanced_multimeshes(co
 			for (const TileSurfaceData* s : group) {
 				const TileSurfaceData& surface = *s;
 				const int32_t mi = surface.materialIndex;
-				casts = casts || mi < 0 || mi >= static_cast<int32_t>(data.materials.size()) || data.materials[mi].castShadows;
-				only = only && mi >= 0 && mi < static_cast<int32_t>(data.materials.size()) && data.materials[mi].shadowOnly;
+				casts = casts || (!prototype.shadowShapes && (mi < 0 || mi >= static_cast<int32_t>(data.materials.size()) || data.materials[mi].castShadows));
+				only = only && (surface.shadowOnly || (mi >= 0 && mi < static_cast<int32_t>(data.materials.size()) && data.materials[mi].shadowOnly));
 				Ref<Material> material = shared.material(surface.materialIndex, surface.hasColors, surface.hasNormals, surface.hasTangents, surface.primitiveType);
 				materials.push_back(material);
 				key += "|" + hex(static_cast<uint64_t>(material->get_instance_id()));
@@ -2052,7 +2102,7 @@ std::vector<Ref<MultiMesh>> CesiumGDModelLoader::create_instanced_multimeshes(co
 				mesh.instantiate();
 				size_t m = 0;
 				for (const TileSurfaceData* surface : group) {
-					mesh->add_surface_from_arrays(surface->primitiveType, surface_arrays(*surface));
+					mesh->add_surface_from_arrays(surface->primitiveType, surface_arrays(*surface), TypedArray<Array>(), surface_levels(*surface));
 					mesh->surface_set_material(mesh->get_surface_count() - 1, materials[m++]);
 				}
 				cache.insert(key, mesh);
