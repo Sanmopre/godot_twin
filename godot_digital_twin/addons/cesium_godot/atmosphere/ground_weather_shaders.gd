@@ -207,7 +207,7 @@ const _TAIL := """
 
 			// Water in the pores darkens a rough surface and makes its colour deeper; it also smooths it
 			float gw_porous = clamp((ROUGHNESS - 0.3) / 0.4, 0.0, 1.0) * (1.0 - METALLIC);
-			vec3 gw_dark = pow(max(ALBEDO, vec3(0.0)), vec3(1.25)) * 0.72;
+			vec3 gw_dark = pow(max(ALBEDO, vec3(0.0)), vec3(1.25)) * 0.64;
 			ALBEDO = mix(ALBEDO, gw_dark, gw_film * gw_porous);
 			float gw_gloss = mix(0.52, mix(0.34, 0.42, smoothstep(15.0, 60.0, -VERTEX.z)), smoothstep(0.7, 0.95, gw_level) * ground_weather_kind.y);
 			ROUGHNESS = mix(ROUGHNESS, min(ROUGHNESS, gw_gloss + (gw_fine.a - 0.5) * 0.16), gw_film);
