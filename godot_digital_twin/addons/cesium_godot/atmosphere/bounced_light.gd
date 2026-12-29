@@ -11,8 +11,8 @@ extends Node
 ## The picture around the camera (a mirror, with distances) is what smooth surfaces reflect: windows show the street in
 ## front of them, also what is behind the camera.
 ##
-## The materials of the tiles keep their StandardMaterial3D; only the shader behind them gets a few lines more, which
-## write IRRADIANCE and RADIANCE. The open sky stays the engine's. Beyond the far box everything is as without this node.
+## The materials of the tiles keep their StandardMaterial3D; only the shader behind them gets a few lines more
+## (TileMaterials), which write IRRADIANCE and RADIANCE. The open sky stays the engine's. Beyond the far box everything is as without this node.
 ##
 ## Nothing is baked and nothing depends on world coordinates: probes keep their place on the ground (an anchor in
 ## Earth-centred coordinates) while the origin moves. Pictures are only taken again when the camera has moved on, the
@@ -101,11 +101,7 @@ var _last := {}
 var _quiet := 0.0
 var _since := 1e9
 
-# Materials: StandardMaterial3D instance id -> {ref: WeakRef, glass, own: Godot's shader, state: _shader_state for it}
-var _materials := {}
-var _asked: Array[int] = [] # materials whose shader is on its way (_ask_shader)
-var _shaders := {} # code -> Shader
-var _check := 0
+var _tile_materials: TileMaterials
 
 # Render thread
 var _pipelines := {}
@@ -120,7 +116,6 @@ static var _globals_added := false
 
 func _ready() -> void:
 	add_to_group(&"bounced_light")
-	add_to_group(&"_native_shader_source_visualizer") # see _ask_shader
 	process_priority = 130 # after GeoViews (50), Atmosphere (110) and NightLights (115)
 	if atmosphere == null:
 		atmosphere = get_tree().get_first_node_in_group(&"atmosphere") as Atmosphere
@@ -139,10 +134,7 @@ func _ready() -> void:
 	RenderingServer.global_shader_parameter_set(&"bounced_light_mirrors", _mirrors_texture.get_rid())
 	_make_cameras()
 	_active = true
-	get_tree().node_added.connect(_on_node_added)
-	if tileset != null and tileset.has_signal(&"material_copied"):
-		tileset.connect(&"material_copied", _on_material_copied)
-	_scan.call_deferred()
+	_tile_materials = TileMaterials.share(self, tileset, 10)
 	_apply_enabled()
 
 
@@ -162,7 +154,8 @@ func _exit_tree() -> void:
 	RenderingServer.global_shader_parameter_set(&"bounced_light_scale", Vector4.ZERO)
 	RenderingServer.global_shader_parameter_set(&"bounced_light_near", Vector4.ZERO)
 	RenderingServer.global_shader_parameter_set(&"bounced_light_far", Vector4.ZERO)
-	_restore_materials()
+	if is_instance_valid(_tile_materials):
+		_tile_materials.leave(self)
 	RenderingServer.call_on_render_thread(_free_gpu_resources)
 
 
@@ -180,7 +173,7 @@ func _apply_enabled() -> void:
 		_pending_step = Callable()
 		busy = false
 		_viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
-		_restore_materials()
+	_tile_materials.update()
 
 
 ## The light is worked out again, as soon as what is running has finished.
@@ -188,115 +181,28 @@ func refresh() -> void:
 	_last.clear()
 
 
-# --- Materials ----------------------------------------------------------------------------
+# --- Materials: what TileMaterials asks ----------------------------------------------------
 
-func _scan() -> void:
-	var root: Node = tileset if tileset != null else get_tree().root
-	for n in root.find_children("*", "GeometryInstance3D", true, false):
-		_on_node_added(n)
+func patches_materials() -> bool:
+	return is_active()
 
 
-func _on_node_added(node: Node) -> void:
-	if not (node is MeshInstance3D or node is MultiMeshInstance3D):
-		return
-	if tileset != null and not TileBuildings.is_part_of(tileset, node):
-		return
-	_add_materials.call_deferred(node)
+func material_key(m: BaseMaterial3D) -> String:
+	return "glass" if _is_glass(m) else ""
 
 
-func _add_materials(node: GeometryInstance3D) -> void:
-	if not is_instance_valid(node):
-		return
-	var mesh: Mesh = null
-	if node is MultiMeshInstance3D:
-		mesh = (node as MultiMeshInstance3D).multimesh.mesh if (node as MultiMeshInstance3D).multimesh != null else null
-	elif node is MeshInstance3D:
-		mesh = (node as MeshInstance3D).mesh
-	add_material(node.material_override)
-	if mesh == null:
-		return
-	for s in mesh.get_surface_count():
-		add_material(mesh.surface_get_material(s))
-		if node is MeshInstance3D and s < (node as MeshInstance3D).get_surface_override_material_count():
-			add_material((node as MeshInstance3D).get_surface_override_material(s))
+func patch_material_code(code: String, key: String) -> String:
+	return Shaders.with_bounced_light(code, key == "glass")
 
 
-## A copy that the tileset made of one of its materials (to fade a tile in or out).
-func _on_material_copied(copy: Material) -> void:
-	add_material(copy)
-
-
-## `material` gets bounced light and reflections (a lit StandardMaterial3D; others are left as they are).
-func add_material(material: Material) -> void:
-	var m := material as BaseMaterial3D
-	if m == null or _materials.has(m.get_instance_id()) or m.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED:
-		return
-	var entry := {"ref": weakref(m), "glass": _is_glass(m), "own": RID(), "state": -1}
-	_materials[m.get_instance_id()] = entry
-	if enabled:
-		_ask_shader(m, entry)
+func material_patched(_m: BaseMaterial3D) -> void:
+	pass
 
 
 ## Panes, and pictures of a room or a shop's display with the pane painted on: textured, very smooth and not a metal.
 static func _is_glass(m: BaseMaterial3D) -> bool:
 	return str(m.get_meta(&"surface_material", "")) == "glass" \
 			or (m.albedo_texture != null and m.roughness <= 0.06 and m.metallic < 0.1)
-
-
-## What decides the shader of a tile's StandardMaterial3D and may change while it is in use.
-static func _shader_state(m: BaseMaterial3D) -> int:
-	return int(m.emission_enabled) | m.transparency << 1 | m.distance_fade_mode << 4 | m.shading_mode << 7
-
-
-## The shader that Godot made for a StandardMaterial3D is not in the API. inspect_native_shader_code() hands it to the
-## nodes of a group (in the editor, the window that shows it), at the end of the frame, in the order of the calls.
-func _ask_shader(m: BaseMaterial3D, entry: Dictionary) -> void:
-	entry.state = _shader_state(m)
-	_asked.append(m.get_instance_id())
-	m.inspect_native_shader_code()
-
-
-func _inspect_shader(own: RID) -> void:
-	if _asked.is_empty():
-		return
-	var entry: Dictionary = _materials.get(_asked.pop_front(), {})
-	var m: BaseMaterial3D = entry.ref.get_ref() if not entry.is_empty() else null
-	if m == null or not own.is_valid() or not is_active():
-		return
-	entry.own = own
-	var code := RenderingServer.shader_get_code(own)
-	var key := ("glass:" if entry.glass else "") + code
-	if not _shaders.has(key):
-		var patched := Shaders.with_bounced_light(code, entry.glass)
-		var made: Shader = null
-		if patched != "":
-			made = Shader.new()
-			made.code = patched
-		_shaders[key] = made
-	if _shaders[key] != null:
-		RenderingServer.material_set_shader(m.get_rid(), (_shaders[key] as Shader).get_rid())
-
-
-## Materials that got another shader since (a lamp that starts to glow) are given bounced light again.
-func _check_materials() -> void:
-	material_count = _materials.size()
-	for id in _materials.keys():
-		var entry: Dictionary = _materials[id]
-		var m: BaseMaterial3D = entry.ref.get_ref()
-		if m == null:
-			_materials.erase(id)
-		elif entry.state != _shader_state(m):
-			_ask_shader(m, entry)
-
-
-func _restore_materials() -> void:
-	for id in _materials:
-		var entry: Dictionary = _materials[id]
-		var m: BaseMaterial3D = entry.ref.get_ref()
-		if m != null and entry.state == _shader_state(m) and (entry.own as RID).is_valid():
-			RenderingServer.material_set_shader(m.get_rid(), entry.own)
-		entry.own = RID()
-		entry.state = -1
 
 
 # --- Cameras ------------------------------------------------------------------------------
@@ -396,9 +302,7 @@ func _process(delta: float) -> void:
 	var eye := _camera()
 	if eye == null or eye.get_world_3d() == null:
 		return
-	_check += 1
-	if _check % 3 == 0:
-		_check_materials()
+	material_count = _tile_materials.count
 	_update_frame()
 	var place := _to_engine.affine_inverse() * eye.global_position
 	_since += delta

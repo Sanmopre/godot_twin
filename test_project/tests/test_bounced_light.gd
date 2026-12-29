@@ -103,10 +103,10 @@ func _test_street() -> void:
 	paving = _light_at(light, Vector3(0, y, 0), Vector3.UP)
 	_check(absf(paving.a - expected) < 0.08, "the same under the glow of a lamp, from the captures alone %.2f" % paving.a)
 	var material: StandardMaterial3D = red.mesh.surface_get_material(0)
-	var entry: Dictionary = light._materials[material.get_instance_id()]
-	_check((entry.own as RID).is_valid(), "materials are changed")
+	var materials := light._tile_materials
+	_check(materials.is_patched(material), "materials are changed")
 	light.enabled = false
-	_check(not (entry.own as RID).is_valid(), "materials are given back")
+	_check(not materials.is_patched(material), "materials are given back")
 	scene.queue_free()
 	await process_frame
 
