@@ -1,6 +1,6 @@
 class_name Ocean
 extends Node
-## The sea: FFT waves (fft/, from GodotOceanWaves) and shore waves on the tileset's sea tiles.
+## The sea: FFT waves (fft/, from GodotOceanWaves) and surf on the beaches, on the tileset's sea tiles.
 ##
 ## - Sea tiles (water tiles whose bodies come from the OSM coastline: metadata osm_id "coastline") get `material`
 ##   (ocean.gdshader) as they load; rivers, lakes and reservoirs keep the tileset's water material.
@@ -12,13 +12,14 @@ extends Node
 ##   field knows the sea. One draw call of ~100k quads (`mesh_resolution` 64), no CPU work per vertex.
 ## - The sea state is set by `sea_wind` (m/s, the wind the waves were raised by: 5 slight, 10 moderate, 15 rough,
 ##   20+ very rough). A stronger Atmosphere wind takes over; its direction (where it blows from) steers the waves.
-##   `sea_state` (0..1, in the material) scales the shore waves.
-## - A ShoreField child keeps the distance to the coast around the camera, for the shore waves.
+##   `sea_state` (0..1, in the material) scales the surf.
+## - A ShoreField child keeps the distance to the coast and the beaches around the camera. Surf breaks on beaches only
+##   (sand in the terrain's land-cover map) that the open sea reaches: not in harbours, nor along quays, moles or rocks.
 ## - A WakeField child draws the wakes of ships (`add_wake`): foam at the bow and along the hull, the Kelvin arms, and
 ##   the stern's turbulent wake, white then a smooth slick that lasts minutes, staying where the ship passed.
 ##
-## Needs the Forward+ or Mobile renderer (compute shaders) and, for the shore waves and the wave mesh, the tileset's
-## ray data (`build_ray_data`) or physics meshes (`create_physics_meshes`).
+## Needs the Forward+ or Mobile renderer (compute shaders) and, for the wave mesh, the tileset's ray data
+## (`build_ray_data`) or physics meshes (`create_physics_meshes`); the surf needs the ray data.
 
 @export var tileset: Cesium3DTileset
 ## A water tile is sea when its metadata `osm_id` is this (tiler: sea bodies come from the OSM coastline).
@@ -60,7 +61,7 @@ extends Node
 @export_range(0.0, 70.0) var pattern_latitude := 40.0
 
 @export_group("Shore")
-## Shore waves and the coastline (the wave mesh needs it to know where the sea is).
+## Surf on the beaches, and the coastline (the wave mesh needs it to know where the sea is).
 @export var shore_waves := true
 
 @export_group("Wakes")

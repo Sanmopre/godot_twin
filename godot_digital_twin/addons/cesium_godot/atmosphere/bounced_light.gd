@@ -199,7 +199,7 @@ func _scan() -> void:
 func _on_node_added(node: Node) -> void:
 	if not (node is MeshInstance3D or node is MultiMeshInstance3D):
 		return
-	if tileset != null and not tileset.is_ancestor_of(node):
+	if tileset != null and not TileBuildings.is_part_of(tileset, node):
 		return
 	_add_materials.call_deferred(node)
 

@@ -17,7 +17,11 @@ using namespace godot;
 
 #include <glm/ext/vector_double3.hpp>
 #include "Utils/TileRayData.h"
+#include <vector>
 #include <memory>
+
+struct HiddenFeatures;
+using TileFeatures = std::vector<Dictionary>; // see CesiumGDModelLoader.h
 
 namespace CesiumGltf {
 	class Model;
@@ -59,6 +63,13 @@ public:
 	/// Ray-query data of the tile mesh (Cesium3DTileset::build_ray_data), or null.
 	void set_ray_data(std::shared_ptr<const TileRayData> data) { m_rayData = std::move(data); }
 	const std::shared_ptr<const TileRayData>& get_ray_data() const { return m_rayData; }
+	/// The features of the tile (rows of its property tables), and those left out of it; null = none.
+	void set_features(std::shared_ptr<const TileFeatures> features, std::shared_ptr<const HiddenFeatures> hidden) {
+		m_features = std::move(features);
+		m_hidden = std::move(hidden);
+	}
+	const std::shared_ptr<const TileFeatures>& get_features() const { return m_features; }
+	const std::shared_ptr<const HiddenFeatures>& get_hidden_features() const { return m_hidden; }
 	/// The node and surface drawing drawn-surface `surface` (tiles with more than 256 surfaces have extra
 	/// MeshInstance3D children). Returns the tile itself for surface < 0.
 	MeshInstance3D* surface_node(int32_t surface, int32_t& localSurface);
@@ -68,6 +79,8 @@ public:
 	
 private:
 	std::shared_ptr<const TileRayData> m_rayData;
+	std::shared_ptr<const TileFeatures> m_features;
+	std::shared_ptr<const HiddenFeatures> m_hidden;
 
 	Ref<ConcavePolygonShape3D> create_trimesh_shape_inverse_winding();	
 
