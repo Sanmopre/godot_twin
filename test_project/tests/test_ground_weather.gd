@@ -52,6 +52,11 @@ func _test_course() -> void:
 	for i in 600:
 		b.advance(0.1, 4.0, 0.0)
 	_check(absf(a.wetness - b.wetness) < 1e-3 and absf(a.puddles - b.puddles) < 1e-3, "at any frame rate")
+	a.shared_time = 1234.5
+	b.shared_time = 1234.5
+	a._process(0.1)
+	b._process(0.7)
+	_check(is_equal_approx(a._time, 34.5) and a._time == b._time, "computers with one clock draw the same rings")
 	for node in [g, a, b]:
 		node.free()
 

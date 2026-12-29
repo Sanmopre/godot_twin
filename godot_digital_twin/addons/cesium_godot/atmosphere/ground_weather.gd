@@ -78,6 +78,10 @@ const KINDS := {
 ## For tests and the debug panel: how often the map was taken.
 var map_updates := 0
 
+## Seconds on a clock that several computers share, set every frame before this node's _process: the rings of the drops in
+## the puddles are then the same on all of them. NAN: a clock of its own.
+var shared_time := NAN
+
 var _tile_materials: TileMaterials
 var _rd: RenderingDevice
 var _viewport: SubViewport
@@ -184,7 +188,7 @@ func is_dry() -> bool:
 # --- The course of the weather --------------------------------------------------------------
 
 func _process(delta: float) -> void:
-	_time = fmod(_time + delta, 600.0)
+	_time = fmod(_time + delta, 600.0) if is_nan(shared_time) else fposmod(shared_time, 600.0)
 	if automatic:
 		var rain := 0.0
 		var snow := 0.0
