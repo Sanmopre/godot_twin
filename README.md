@@ -14,7 +14,7 @@ A Godot 4.7 GDExtension and addon for building digital twins of real places: str
 - **Visibility and fog.** Meteorological visibility (haze) and a ground fog layer with base and top, in the sky, the aerial perspective and the clouds alike.
 - **Night lights.** Street lamps of the tiler's furniture layer glow and light the street near the camera, building windows light up by the local time of day, the city's light glows on the fog and clouds.
 - **Ocean.** FFT wind waves and whitecaps on the sea, surf on the beaches, sea state from the wind.
-- **Weather.** Rain, hail and snow particles around every camera, driven by the Atmosphere's Weather group.
+- **Weather.** Rain, hail and snow particles around every camera, driven by the Atmosphere's Weather group. The ground gets wet, with puddles, or white, and dries or thaws again.
 - **Airport lights.** Light materials glow (KHR_materials_emissive_strength) and each lamp gets a sprite that keeps
   its size and brightness with distance, so runway rows stay visible as points.
 - **Ray queries.** `Cesium3DTileset.raycast()` against the tiles shown, without physics (BVH built on the load worker).
@@ -384,7 +384,20 @@ The ocean material carries the meta `water = true`, for tools that classify surf
 
 The `Atmosphere` node's **Weather** group (precipitation type, intensity, wind speed and direction, particle scale)
 drives a `Precipitation` node: two particle boxes per eyepoint that tile space around each camera and move with the
-camera's ECEF displacement, so the floating origin does not drag them. Visual only: the ground is not affected.
+camera's ECEF displacement, so the floating origin does not drag them.
+
+**GroundWeather** (`atmosphere`, `georeference`, `tileset`, `camera`) is what they do to the ground, the roofs and everything else of the tiles:
+
+- three stores, `wetness`, `puddles` and `snow_depth`, that the Atmosphere's rain and snow fill and that dry or thaw (`speed` times faster than
+  in reality; `thaw`; `automatic` off keeps them as set; `fixed_wetness`, `fixed_puddles`, `fixed_snow_depth` from 0 on override them);
+- a picture from above of the tiles, 256 m wide with 25 cm pixels, taken again when the camera has moved 40 m or tiles have loaded. It says what is
+  sheltered, and where the ground is lower than around it: that is where puddles are. Cameras elsewhere, and farther than 128 m, have no shelter;
+- `extras.surface_material` decides how much a surface takes (`KINDS`): no puddles on walls and leaves, no water on glass, little snow on people. The map
+  sees vegetation with holes, so part of the rain falls through trees;
+- its lines go into the shader behind each StandardMaterial3D through **TileMaterials**, which BouncedLight uses as well. A node with the four methods
+  described there can add its own.
+
+Test: `test_ground_weather.gd` in `test_project/tests` (needs a window or xvfb).
 
 ## Airport lights
 
