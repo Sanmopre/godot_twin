@@ -390,6 +390,26 @@ It gives the same hits as the physics shapes without their main-thread cost, whi
 height-above-terrain and line-of-sight queries. `Cesium3DTile.get_ray_faces()` returns a tile's triangles from the same
 data. `GeoCamera.terrain_floor` and the ocean's ShoreField use it when it is on.
 
+### Anywhere: TerrainQueryLayer
+
+`raycast` only knows the tiles shown now. A tileset may also have a **query layer**: a folder `query/` with the ground,
+water, buildings, other built things and tree crowns in small files without pictures, made by `tiler query` of
+[spain_tileset_generator](https://github.com/Sanmopre/spain_tileset_generator) (format: its `contract/query.md`).
+`TerrainQueryLayer` answers from it anywhere, with nothing loaded or drawn, in earth-centred coordinates and doubles:
+
+```gdscript
+var layer := TerrainQueryLayer.new()
+layer.open("C:/tiles/madrid/query")
+var ground := layer.height(40.4126, -3.7089) # {height, surface_material, class, name, normal, position...}, {} = nothing there
+# origin and direction are ECEF (PackedFloat64Array); a sight line that 1.5 m of leaves stop
+var hit := layer.raycast(origin, direction, 0.0, 5000.0, TerrainQueryLayer.MASK_ALL, 1.5)
+```
+
+The mask chooses what stops a ray (`MASK_GROUND`, `WATER`, `BUILDING`, `OBJECT`, `TREE`, `BUSH`). Files are read when a ray
+first needs them, or ahead of that with `preload(latitude, longitude, megabytes)`; `memory_limit` bounds what stays in
+memory. `set_building_top(name, height)` removes what lies above a height from one building. The layer has to be on this
+computer: tilesets from a web server have none.
+
 ## Road traffic (optional module)
 
 `traffic/` builds a separate extension, `addons/twin_traffic` (`TrafficSimulation`): visual-only cars and
