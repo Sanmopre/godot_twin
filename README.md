@@ -81,6 +81,7 @@ godot --headless --path . --script res://tests/test_multiview.gd   # multi-view 
 godot --headless --path . --script res://tests/test_lod_fade.gd    # soft changes between levels of detail
 godot --path . --audio-driver Dummy --resolution 64x64 --script res://tests/test_bounced_light.gd    # bounced light (needs a window)
 godot --headless --path . --script res://tests/test_night_lamps.gd  # street lamps at night
+godot --headless --path . --script res://tests/test_packed_pieces.gd  # pieces shared by tiles, in packed files
 godot --path . res://scenes/multiview_demo.tscn                     # multi-view demo
 ```
 
