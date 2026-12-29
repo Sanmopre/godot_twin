@@ -2,6 +2,7 @@ extends SceneTree
 ## Test of BouncedLight on a street made of boxes: 8 m wide between walls 16 m high, the sun on one wall.
 ## - The share of open sky that reaches the paving is what geometry says.
 ## - The wall in the shade gets light from the sunlit one, in its colour; an open square gets nearly the whole sky.
+## - The glow of a lamp does not count as something solid.
 ## - Materials get the code for it, and their own shader back when it is switched off.
 ##
 ## Needs a RenderingDevice (a window or xvfb); headless, only the change of the shader code is tested.
@@ -58,6 +59,14 @@ func _test_street() -> void:
 	_box(scene, Vector3(600, 2, 600), Vector3(0, -1, 0), Color(0.3, 0.3, 0.3))
 	var red := _box(scene, Vector3(20, HEIGHT, 160), Vector3(-WIDTH / 2 - 10, HEIGHT / 2, 0), Color(0.8, 0.1, 0.1))
 	_box(scene, Vector3(20, HEIGHT, 160), Vector3(WIDTH / 2 + 10, HEIGHT / 2, 0), Color(0.6, 0.6, 0.6))
+	# The glow of a street lamp writes its depth: it must not hide the street from the captures
+	var glow := MeshInstance3D.new()
+	glow.mesh = QuadMesh.new()
+	glow.material_override = ShaderMaterial.new()
+	glow.material_override.shader = preload("res://addons/cesium_godot/atmosphere/night_light_sprite.gdshader")
+	glow.custom_aabb = AABB(Vector3.ONE * -50.0, Vector3.ONE * 100.0)
+	glow.position = Vector3(0, HEIGHT - 1.0, 10)
+	scene.add_child(glow)
 	var camera := Camera3D.new()
 	scene.add_child(camera)
 	camera.position = Vector3(0, 2, 0)
@@ -71,9 +80,7 @@ func _test_street() -> void:
 	for i in 3:
 		await process_frame
 	_check(light.updates >= 1, "worked out in time")
-	RenderingServer.call_on_render_thread(func() -> void:
-		_data = RenderingServer.get_rendering_device().texture_get_data(light._textures[&"probes"], 0))
-	RenderingServer.force_sync()
+	_read_probes(light)
 	var y := 1.5
 	var expected := (WIDTH / 2) / Vector2(WIDTH / 2, HEIGHT - y).length()
 	var paving := _light_at(light, Vector3(0, y, 0), Vector3.UP)
@@ -82,6 +89,19 @@ func _test_street() -> void:
 	_check(square.a > 0.65, "sky over the open ground %.2f" % square.a)
 	var shade := _light_at(light, Vector3(WIDTH / 2 - 1.0, HEIGHT - 4.0, 0), Vector3.LEFT)
 	_check(shade.r > 0.03 and shade.r > shade.b * 2.0, "wall in the shade lit by the red one: %s" % shade)
+	# Without the picture at the camera, which sees all of this street, the captures have to do it alone
+	light.reflections = false
+	light._mirrors.clear()
+	var want := light.updates + 2
+	light.refresh()
+	start = Time.get_ticks_msec()
+	while light.updates < want and Time.get_ticks_msec() - start < 120000:
+		await process_frame
+	for i in 3:
+		await process_frame
+	_read_probes(light)
+	paving = _light_at(light, Vector3(0, y, 0), Vector3.UP)
+	_check(absf(paving.a - expected) < 0.08, "the same under the glow of a lamp, from the captures alone %.2f" % paving.a)
 	var material: StandardMaterial3D = red.mesh.surface_get_material(0)
 	var entry: Dictionary = light._materials[material.get_instance_id()]
 	_check((entry.own as RID).is_valid(), "materials are changed")
@@ -89,6 +109,12 @@ func _test_street() -> void:
 	_check(not (entry.own as RID).is_valid(), "materials are given back")
 	scene.queue_free()
 	await process_frame
+
+
+func _read_probes(light: BouncedLight) -> void:
+	RenderingServer.call_on_render_thread(func() -> void:
+		_data = RenderingServer.get_rendering_device().texture_get_data(light._textures[&"probes"], 0))
+	RenderingServer.force_sync()
 
 
 ## The light on a surface facing `normal`, as the materials read it (nearest probe). rgb: bounced, a: share of the sky.

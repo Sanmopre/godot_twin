@@ -1,6 +1,6 @@
 extends CompositorEffect
-## Compositor effect of the capture camera of BouncedLight: copies the linear colour and the depth of the picture just
-## drawn to a layer of a texture. Used on the render thread only, but for set_target() (called through it).
+## Compositor effects of the capture camera of BouncedLight: copy the picture being drawn to a layer of a texture. One
+## takes the depth before the transparent pass (glows and glass may write theirs), one the linear colour after it. Used on the render thread only, but for set_target() (called through it).
 
 const Shaders := preload("bounced_light_shaders.gd")
 
@@ -11,10 +11,12 @@ var _sampler := RID()
 var _target := RID()
 var _layer := 0
 var _radial := false
+var _color := false
 
 
-func _init() -> void:
-	effect_callback_type = EFFECT_CALLBACK_TYPE_POST_TRANSPARENT
+func _init(color := false) -> void:
+	_color = color
+	effect_callback_type = EFFECT_CALLBACK_TYPE_POST_TRANSPARENT if color else EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT
 	access_resolved_color = true
 	access_resolved_depth = true
 
@@ -60,7 +62,8 @@ func _render_callback(callback_type: int, render_data: RenderData) -> void:
 		push.append_array([column.x, column.y, column.z, column.w])
 	var bytes := push.to_byte_array()
 	bytes.append_array(PackedInt32Array([_layer, 1 if _radial else 0]).to_byte_array())
-	bytes.append_array(PackedFloat32Array([Shaders.SKY_DISTANCE, 0.0]).to_byte_array())
+	bytes.append_array(PackedFloat32Array([Shaders.SKY_DISTANCE]).to_byte_array())
+	bytes.append_array(PackedInt32Array([1 if _color else 0]).to_byte_array())
 	var uniforms: Array[RDUniform] = []
 	for i in 3:
 		var u := RDUniform.new()

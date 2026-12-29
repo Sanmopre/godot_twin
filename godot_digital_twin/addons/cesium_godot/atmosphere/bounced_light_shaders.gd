@@ -35,13 +35,13 @@ const CAPTURE := """#version 450
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D color_texture;
 layout(set = 0, binding = 1) uniform sampler2D depth_texture;
-layout(set = 0, binding = 2, rgba16f) writeonly uniform image2DArray target;
+layout(set = 0, binding = 2, rgba16f) uniform image2DArray target;
 layout(push_constant, std430) uniform Push {
 	mat4 inv_projection;
 	int layer;
 	int radial;
 	float sky_distance;
-	float pad;
+	int color; // 1: the colour, 0: the distance
 } pc;
 
 void main() {
@@ -51,6 +51,13 @@ void main() {
 		return;
 	}
 	vec2 uv = (vec2(id) + 0.5) / vec2(size);
+	vec4 before = imageLoad(target, ivec3(id, pc.layer));
+	if (pc.color != 0) {
+		vec3 c = textureLod(color_texture, uv, 0.0).rgb;
+		// A lamp's bulb or the sun in a pane would light the street as a voxel of 1 m
+		imageStore(target, ivec3(id, pc.layer), vec4(min(max(c, vec3(0.0)), vec3(16.0)), before.a));
+		return;
+	}
 	float depth = textureLod(depth_texture, uv, 0.0).r;
 	float dist = pc.sky_distance;
 	if (depth > 0.0) {
@@ -58,10 +65,7 @@ void main() {
 		p.xyz /= p.w;
 		dist = pc.radial != 0 ? length(p.xyz) : -p.z;
 	}
-	vec3 c = textureLod(color_texture, uv, 0.0).rgb;
-	// A lamp's bulb or the sun in a pane would light the street as a voxel of 1 m
-	c = min(max(c, vec3(0.0)), vec3(16.0));
-	imageStore(target, ivec3(id, pc.layer), vec4(c, dist));
+	imageStore(target, ivec3(id, pc.layer), vec4(before.rgb, dist));
 }
 """
 
@@ -145,6 +149,8 @@ void main() {
 	float size = v.corner.w;
 	vec3 p = v.corner.xyz + (vec3(id) + 0.5) * size;
 	bool empty = false;
+	// Seen through: this far in front of what a capture saw. Large voxels need less, or they close narrow streets
+	float free = size > 2.0 ? -0.1 : -0.5;
 	vec4 color = vec4(0.0);
 	ivec2 pixels = textureSize(views, 0).xy;
 	for (int i = 0; i < 6; i++) {
@@ -158,7 +164,7 @@ void main() {
 		}
 		vec4 s = texelFetch(views, ivec3(ivec2((at * 0.5 + 0.5) * vec2(pixels)), i), 0);
 		float behind = (dot(q, v.view[i].forward.xyz) - s.a) / size;
-		if (behind < -0.5) {
+		if (behind < free) {
 			empty = true;
 		} else if (behind < 1.0) {
 			color += vec4(s.rgb, 1.0);
@@ -173,7 +179,7 @@ void main() {
 		// Beyond this a texel is wider than a voxel
 		if (r < size * 200.0) {
 			float behind = (r - s.a) / size;
-			if (behind < -0.5) {
+			if (behind < free) {
 				empty = true;
 			} else if (behind < 1.0) {
 				color += vec4(s.rgb, 1.0);

@@ -20,7 +20,8 @@ varying float v_scale;
 void vertex() {
 	vec3 centre = (MODELVIEW_MATRIX * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
 	float dist = length(centre);
-	float metres_per_pixel = 2.0 * dist / (PROJECTION_MATRIX[1][1] * VIEWPORT_SIZE.y);
+	// An orthogonal camera (the pictures of BouncedLight) shows all distances at the same size
+	float metres_per_pixel = 2.0 * (PROJECTION_MATRIX[3][3] > 0.5 ? 1.0 : dist) / (PROJECTION_MATRIX[1][1] * VIEWPORT_SIZE.y);
 	// Smooth maximum of the two sizes: no kink where the pixel minimum takes over
 	float px = min_pixels * metres_per_pixel;
 	float s = sqrt(size * size + px * px);

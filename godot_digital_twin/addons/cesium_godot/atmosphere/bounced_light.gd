@@ -75,7 +75,7 @@ var _rd: RenderingDevice
 var _active := false
 var _viewport: SubViewport
 var _eye: Camera3D
-var _effect: Capture
+var _effects: Array[Capture] = []
 var _environment: Environment
 var _tile_view: SubViewport
 var _tile_camera: Camera3D
@@ -231,10 +231,16 @@ func add_material(material: Material) -> void:
 	var m := material as BaseMaterial3D
 	if m == null or _materials.has(m.get_instance_id()) or m.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED:
 		return
-	var entry := {"ref": weakref(m), "glass": str(m.get_meta(&"surface_material", "")) == "glass", "own": RID(), "state": -1}
+	var entry := {"ref": weakref(m), "glass": _is_glass(m), "own": RID(), "state": -1}
 	_materials[m.get_instance_id()] = entry
 	if enabled:
 		_ask_shader(m, entry)
+
+
+## Panes, and pictures of a room or a shop's display with the pane painted on: textured, very smooth and not a metal.
+static func _is_glass(m: BaseMaterial3D) -> bool:
+	return str(m.get_meta(&"surface_material", "")) == "glass" \
+			or (m.albedo_texture != null and m.roughness <= 0.06 and m.metallic < 0.1)
 
 
 ## What decides the shader of a tile's StandardMaterial3D and may change while it is in use.
@@ -304,9 +310,9 @@ func _make_cameras() -> void:
 	_viewport.gui_disable_input = true
 	_viewport.set_meta(&"own_render_settings", true)
 	_eye = Camera3D.new()
-	_effect = Capture.new()
+	_effects = [Capture.new(false), Capture.new(true)]
 	var compositor := Compositor.new()
-	compositor.compositor_effects = [_effect]
+	compositor.compositor_effects = [_effects[0], _effects[1]]
 	_eye.compositor = compositor
 	_viewport.add_child(_eye)
 	add_child(_viewport)
@@ -662,7 +668,8 @@ func _tiles_shown() -> int:
 # --- Render thread ------------------------------------------------------------------------
 
 func _set_capture_target(texture: StringName, layer: int, radial: bool) -> void:
-	_effect.set_target(_textures.get(texture, RID()), layer, radial)
+	for effect in _effects:
+		effect.set_target(_textures.get(texture, RID()), layer, radial)
 
 
 func _create_gpu_resources() -> void:
