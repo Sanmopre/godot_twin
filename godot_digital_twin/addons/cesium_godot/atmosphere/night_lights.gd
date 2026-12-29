@@ -36,7 +36,8 @@ const WINDOW_SHADER := preload("night_windows.gdshader")
 @export_range(-12.0, 10.0) var lights_on_elevation := 2.0
 
 @export_group("Street lamps")
-## Surface materials (meta surface_material) of a lamp model: the instanced models made of them are lamps.
+## Surface materials (meta surface_material) of a lamp's light: the instanced models made of them are lamps, also on a post
+## of another material when the light is right above it.
 @export var lamp_surfaces := PackedStringArray(["light"])
 ## Shortest model that is a street lamp (m): lower lamp models (bollards, crosses) are left dark.
 @export var min_lamp_height := 2.5
@@ -186,13 +187,18 @@ func _lamp_model(mesh: Mesh) -> Array:
 	var result := []
 	var box := mesh.get_aabb()
 	var ok := box.end.y >= min_lamp_height and mesh.get_surface_count() > 0
+	var plain := false # has surfaces of other materials: a metal post, a base
+	var on_axis := false
 	var heads := [] # [volume, material] of the surfaces in the top quarter
 	var low := {} # materials used below the light: the post, and a bulb that shares its pictures with it
 	for s in mesh.get_surface_count():
 		var m := mesh.surface_get_material(s)
-		if m == null or m.has_meta(&"emissive_strength") or not str(m.get_meta(&"surface_material", "")) in lamp_surfaces:
+		if m == null or m.has_meta(&"emissive_strength"):
 			ok = false
 			break
+		if not str(m.get_meta(&"surface_material", "")) in lamp_surfaces:
+			plain = true
+			continue
 		# The lamp's light: the smallest surface in the top quarter of the model
 		var arrays := mesh.surface_get_arrays(s)
 		var v: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
@@ -205,8 +211,13 @@ func _lamp_model(mesh: Mesh) -> Array:
 		if sb.position.y < box.position.y + box.size.y * 0.5:
 			low[m] = true
 		elif sb.get_center().y > box.position.y + box.size.y * 0.75:
+			# On a post of another material the light must stand right above its foot, where the light of a street
+			# lamp is put: the heads of arms are lanterns (_mesh_lanterns)
+			var middle := sb.get_center()
+			if Vector2(middle.x, middle.z).length() < 0.25:
+				on_axis = true
 			heads.append([volume, m])
-	if ok:
+	if ok and (not plain or on_axis):
 		var best: Material = null
 		var best_volume := INF
 		for head in heads:
@@ -491,6 +502,8 @@ func _update_lanterns(exposure: float) -> void:
 
 func _is_window_material(m: Material) -> bool:
 	if not (m is StandardMaterial3D) or (m as StandardMaterial3D).albedo_texture == null:
+		return false
+	if (m as StandardMaterial3D).transparency == BaseMaterial3D.TRANSPARENCY_ALPHA: # grime on a wall
 		return false
 	return str(m.get_meta(&"surface_material", "")) in window_surfaces
 
