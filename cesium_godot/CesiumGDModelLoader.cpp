@@ -2091,8 +2091,8 @@ std::vector<Ref<MultiMesh>> CesiumGDModelLoader::create_instanced_multimeshes(co
 			for (const TileSurfaceData* s : group) {
 				const TileSurfaceData& surface = *s;
 				const int32_t mi = surface.materialIndex;
-				casts = casts || prototype.shadowShapes ? false : mi < 0 || mi >= static_cast<int32_t>(data.materials.size()) || data.materials[mi].castShadows;
-				only = only && mi >= 0 && mi < static_cast<int32_t>(data.materials.size()) && data.materials[mi].shadowOnly;
+				casts = casts || (!prototype.shadowShapes && (mi < 0 || mi >= static_cast<int32_t>(data.materials.size()) || data.materials[mi].castShadows));
+				only = only && (surface.shadowOnly || (mi >= 0 && mi < static_cast<int32_t>(data.materials.size()) && data.materials[mi].shadowOnly));
 				Ref<Material> material = shared.material(surface.materialIndex, surface.hasColors, surface.hasNormals, surface.hasTangents, surface.primitiveType);
 				materials.push_back(material);
 				key += "|" + hex(static_cast<uint64_t>(material->get_instance_id()));

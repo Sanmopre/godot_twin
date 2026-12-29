@@ -45,11 +45,12 @@ func _run() -> void:
 		_check(cast[2].triangles < 3000 and not cast[2].levels.is_empty(), "a ball of 4800 with %d, then %s" % [cast[2].triangles, cast[2].levels])
 		_check(cast[2].size.is_equal_approx(drawn[1].size) or (cast[2].size - drawn[1].size).length() < 0.1, "and it is as large: %s" % cast[2].size)
 	var piece: Array = with.get("piece %d" % OFF, [])
-	_check(piece.size() == 1 and not piece[0].levels.is_empty(), "the instanced ball has coarser levels")
-	_check(with.get("piece %d" % ONLY, []).size() == 1, "and a shape for its shadow")
+	_check(piece.size() == 2 and not piece[0].levels.is_empty() and not with.has("piece %d" % ON), "the instanced ball has coarser levels")
+	var piece_cast: Array = with.get("piece %d" % ONLY, [])
+	_check(piece_cast.size() == 2 and piece_cast[0].triangles == 2 and piece_cast[1].cull == BaseMaterial3D.CULL_DISABLED, "its leaf and the ball's shape are only in the shadow maps")
 
 	var without := await _load(false)
-	_check(without.get("mesh %d" % ON, []).size() == 3 and without.get("piece %d" % ON, []).size() == 1 and without.size() == 2, "off: the drawn surfaces cast")
+	_check(without.get("mesh %d" % ON, []).size() == 3 and without.get("piece %d" % ON, []).size() == 2 and without.size() == 2, "off: the drawn surfaces cast %s" % [without.keys()])
 	print("[shapes] %s" % ("PASS" if _ok else "FAIL"))
 	quit(0 if _ok else 1)
 
@@ -140,7 +141,7 @@ func _write_tileset() -> void:
 	var picture := Image.create(4, 4, false, Image.FORMAT_RGBA8)
 	picture.fill(Color(0.2, 0.6, 0.2, 1.0))
 	var merged := [_primitive(sheet, Vector3.ZERO, 0), _primitive(ball, Vector3(0, 3, 0), 1), _primitive(leaf, Vector3(6, 3, 0), 2)]
-	var single := [_primitive(ball, Vector3.ZERO, 1)]
+	var single := [_primitive(ball, Vector3.ZERO, 1), _primitive(leaf, Vector3(0, 2, 0), 2)]
 	var places := _accessor(PackedVector3Array([Vector3(-6, 3, 0), Vector3(6, 6, 0)]).to_byte_array(), 5126, 2, "VEC3")
 	_write("shapes.gltf", {"asset": {"version": "2.0"}, "extensionsUsed": ["EXT_mesh_gpu_instancing"], "scene": 0, "scenes": [{"nodes": [0, 1]}],
 		"nodes": [{"mesh": 0}, {"mesh": 1, "extensions": {"EXT_mesh_gpu_instancing": {"attributes": {"TRANSLATION": places}}}}],
