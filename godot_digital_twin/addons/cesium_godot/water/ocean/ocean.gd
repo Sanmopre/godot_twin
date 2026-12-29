@@ -81,14 +81,11 @@ extends Node
 @export var mesh_max_height := 1500.0
 
 ## Seconds on a clock that several computers share, set every frame before this node's _process: they then show the same
-## waves, surf and wakes at the same instant. NAN: a clock of its own. `shared_time_offset` is what brings the shaders'
-## TIME to that clock.
-var shared_time := NAN
-var shared_time_offset := 0.0:
+## waves, surf and wakes at the same instant. NAN: a clock of its own.
+var shared_time := NAN:
 	set(v):
-		if v != shared_time_offset:
-			shared_time_offset = v
-			material.set_shader_parameter(&"time_offset", v)
+		shared_time = v
+		material.set_shader_parameter(&"shared_time", shader_time(v))
 
 var cascades: Array[WaveCascadeParameters] = []
 var generator: WaveGenerator
@@ -177,6 +174,11 @@ func _process(delta: float) -> void:
 		_next_update = _time + step
 		generator.update(update_delta, cascades)
 	_time += delta
+
+
+## What the water shaders take as their `shared_time`: within an hour, for the precision of a shader's numbers.
+static func shader_time(time: float) -> float:
+	return -1.0 if is_nan(time) else fposmod(time, 3600.0)
 
 
 ## The waves at `shared_time`: updated at whole steps of the shared clock, the same instants everywhere.
