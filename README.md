@@ -83,6 +83,7 @@ godot --path . --audio-driver Dummy --resolution 64x64 --script res://tests/test
 godot --headless --path . --script res://tests/test_night_lamps.gd  # street lamps at night
 godot --headless --path . --script res://tests/test_packed_pieces.gd  # pieces shared by tiles, in packed files
 godot --headless --path . --script res://tests/test_shadow_stand_in.gd  # simple trees cast the shadows of detailed ones
+godot --headless --path . --script res://tests/test_eye_adaptation.gd  # brightness does not flicker with slow frames
 godot --path . res://scenes/multiview_demo.tscn                     # multi-view demo
 ```
 

@@ -21,6 +21,7 @@ extends Node
 @export var night_elevation := -4.0
 
 var _attributes := CameraAttributesPractical.new()
+var _last_usec := 0
 
 
 func _ready() -> void:
@@ -42,7 +43,17 @@ func allowed_gain(sun_elevation: float) -> float:
 	return lerpf(1.0, max_gain, smoothstep(night_elevation, night_elevation + 8.0, sun_elevation))
 
 
+## Speed for a frame that took this long (s). The engine moves the brightness by speed * time, not limited to the whole
+## way: after a frame of more than 1 / speed it overshoots, and the image flashes (every other frame when all are slow).
+## The time is the real one: the delta of _process is capped by the engine, the renderer's is not.
+func frame_speed(seconds: float) -> float:
+	return minf(speed, 1.0 / maxf(seconds, 0.001))
+
+
 func _process(_delta: float) -> void:
+	var now := Time.get_ticks_usec()
+	var seconds := (now - _last_usec) / 1e6 if _last_usec > 0 else 1e6
+	_last_usec = now
 	if camera == null or not is_instance_valid(camera):
 		return
 	if not enabled:
@@ -57,6 +68,6 @@ func _process(_delta: float) -> void:
 	# The engine scales the image by scale / mean luminance, with the mean held between two limits given as
 	# sensitivities (ISO; luminance = ISO * 0.125 / 100)
 	_attributes.auto_exposure_scale = bright_enough
-	_attributes.auto_exposure_speed = speed
+	_attributes.auto_exposure_speed = frame_speed(seconds)
 	_attributes.auto_exposure_max_sensitivity = bright_enough * 800.0
 	_attributes.auto_exposure_min_sensitivity = bright_enough * 800.0 / allowed_gain(elevation)
