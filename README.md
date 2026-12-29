@@ -273,6 +273,7 @@ At runtime the `Atmosphere` node:
 | | `adaptation` | 0.65 | 0 = fixed exposure (black nights), 1 = nights as bright as day |
 | | `min_brightness` | 0.03 | Lowest brightness of a white surface at night; 0 = physically dark |
 | | `adaptation_speed` | 1.5 | Eye adaptation speed (1/s); 0 = instant |
+| | `ambient_scale` | 1 | Sky light on surfaces; a little over 1 stands for the light that sunlit walls and paving throw into shaded streets |
 | | `exposure_override` | 0 | If > 0, fixed exposure in display units per lux |
 | Display | `sun_disk_scale` | 0.02 | Brightness of the sun disk (1 = physical, blinding) |
 | | `star_brightness` | 1 | Star brightness multiplier |
@@ -287,6 +288,10 @@ At runtime the `Atmosphere` node:
 The haze is part of the air (its LUTs are rebuilt when it changes): the sky, the sunlight and the aerial perspective all see it. The fog layer is a spherical shell drawn analytically in the aerial perspective pass, lit by the sun, moon and sky through it (diffuse transmission) and by the city's light from below (`ground_glow_luminance`, set by NightLights); inside it, the light and the exposure dim as under an overcast.
 
 The air itself (Rayleigh, Mie, ozone, ground albedo, thickness) is in the `AtmosphereParameters` resource.
+
+Two more nodes work with it:
+- **EyeAdaptation** (`atmosphere`, `camera`) brightens the image of one camera by up to `max_gain` when most of it is dark, by day only: the Atmosphere exposes for ground in the sun, which leaves a narrow street in the shade almost black. It uses the camera's automatic exposure, so what is rendered, and what the sensors read, stays the same.
+- **NightLights** lights street lamps, painted windows and rooms. A room is a glTF material with an emissive picture and `extras.lit_share` (0..1): it is dark by day, and lit at night while at least that share of all windows is.
 
 From scripts:
 - `Atmosphere.scene_illuminance_lux` and `Atmosphere.exposure` give the current light level;
@@ -334,6 +339,7 @@ After a camera jump, call `reset_history()` on the node to discard the temporal 
 
 - **Street lamps**: instanced models (EXT_mesh_gpu_instancing) at least `min_lamp_height` tall, made of `lamp_surfaces` (the tiler's `surface_material` `light`) and not already emissive. The lamp's head glows (`lamp_luminance`, cd/m²), each lamp gets a glow sprite that stays a few pixels wide and fades out at `sprite_fade` (m), and the `lamp_lights` lamps nearest the camera get a SpotLight3D (`lamp_intensity`, cd, inverse square) that lights the street below; each light follows its lamp's tile every frame (the floating origin moves the world under the camera). On screen the head and glow are at most `lamp_max_display` and a white street under a lamp at most `lamp_pool_max_display`, so the raised night exposure does not turn them into glare.
 - **Lit windows**: textured `window_surfaces` (plaster, stone, brick facades) get an additive pass that lights the glass of their texture (dark, bluish texels; plain facades have none). A share of windows lights up by the local solar time (`window_lit_by_hour`), chosen per window, wall and building; some are cooler (LED, TV). `window_luminance` (cd/m²), at most `window_max_display` on screen.
+- **Lanterns**: every other lamp whose glass is a transparent or emissive material of `lamp_surfaces`, also when it is merged into the mesh of a tile, as in detailed districts. Each one gets an OmniLight3D (`lantern_intensity`, cd, reach `lantern_range`) that lights the walls and the street around it, up to `lantern_distance` from the camera. Flat panels at least `min_panel_width` wide are the lamps of tall road lights and get a SpotLight3D that lights the road below.
 - **City glow**: the lamps around the camera light the fog and the clouds from below (`Atmosphere.ground_glow_luminance`); `exposure_weight` of their light counts in the exposure, so the night stays readable.
 
 Everything is in physical units times the Atmosphere's exposure: invisible by day, in proportion to the moonlight at night.

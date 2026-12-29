@@ -96,6 +96,10 @@ struct TileMaterialData {
 	/// glTF material extras.light == true: a light fixture (e.g. airport lights), whose emission the tileset
 	/// also scales by its light_emission_scale.
 	bool light = false;
+	/// glTF material extras.lit_share (0..1): a window with somebody at home, whose emission (its lit room) shows at
+	/// night while more than this share of the windows is lit. Kept as meta "lit_share"; dark until NightLights lights it.
+	/// Below 0: not a window of that kind.
+	float litShare = -1.0f;
 	/// glTF material extras.surface_material (older tilesets: extras.spain_material): what the surface is made of
 	/// (an id of the tileset's materials.json, e.g. "asphalt"), for sensor simulations. Kept on the Godot material
 	/// as meta "surface_material".

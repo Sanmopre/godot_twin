@@ -60,6 +60,13 @@ const TWILIGHT_LOG_LUX := [[-18.0, -3.3], [-15.0, -3.0], [-12.0, -2.1], [-10.0, 
 @export_range(0.0, 0.5) var min_brightness := 0.03
 ## Speed of the eye adaptation (1/s). 0 = instant.
 @export var adaptation_speed := 1.5
+## Scale of the sky's ambient light (1 = the open sky alone). Between buildings, walls and paving in the sun light the
+## shaded side too, which screen-space effects only catch in part: a little over 1 stands for it.
+@export_range(0.0, 4.0) var ambient_scale := 1.0:
+	set(value):
+		ambient_scale = value
+		if world_environment != null and world_environment.environment != null:
+			world_environment.environment.ambient_light_energy = value
 ## If > 0, a fixed exposure in display units per lux (disables the automatic exposure).
 @export var exposure_override := 0.0
 
@@ -519,7 +526,7 @@ func _setup_sky_material() -> void:
 	env.background_energy_multiplier = 1.0
 	env.sky = sky
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-	env.ambient_light_energy = 1.0
+	env.ambient_light_energy = ambient_scale
 	env.ambient_light_sky_contribution = 1.0
 	env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
 	# Godot's fog would double-count the atmosphere
