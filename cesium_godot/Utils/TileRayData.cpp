@@ -23,24 +23,35 @@ std::shared_ptr<const TileRayData> TileRayData::build(const std::vector<TileSurf
 	auto data = std::make_shared<TileRayData>();
 	std::vector<uint32_t> indices;
 	std::vector<uint16_t> surfaceOf;
+	std::vector<int32_t> featureOf;
+	bool anyFeature = false;
 	int32_t drawn = 0;
 	for (const TileSurfaceData& surface : surfaces) {
 		if (surface.vertices.is_empty() || surface.indices.is_empty()) {
 			continue; // not drawn (create_tile_meshes skips it too)
 		}
 		const int32_t k = drawn++;
+		data->m_surfaceUv.push_back(surface.rayUv);
+		data->m_materials.push_back(surface.surfaceMaterial);
 		if (surface.primitiveType != Mesh::PRIMITIVE_TRIANGLES) {
 			continue;
 		}
 		const uint32_t base = static_cast<uint32_t>(data->m_vertices.size());
 		const Vector3* v = surface.vertices.ptr();
 		data->m_vertices.insert(data->m_vertices.end(), v, v + surface.vertices.size());
+		if (surface.rayUv && surface.uv0.size() == surface.vertices.size()) {
+			data->m_uv.resize(base);
+			data->m_uv.insert(data->m_uv.end(), surface.uv0.ptr(), surface.uv0.ptr() + surface.uv0.size());
+		}
 		const int32_t* idx = surface.indices.ptr();
 		for (int64_t i = 0; i + 2 < surface.indices.size(); i += 3) {
 			indices.push_back(base + static_cast<uint32_t>(idx[i]));
 			indices.push_back(base + static_cast<uint32_t>(idx[i + 1]));
 			indices.push_back(base + static_cast<uint32_t>(idx[i + 2]));
 			surfaceOf.push_back(static_cast<uint16_t>(std::min(k, 65535)));
+			const int32_t feature = static_cast<size_t>(idx[i]) < surface.features.size() ? surface.features[idx[i]] : -1;
+			featureOf.push_back(feature);
+			anyFeature = anyFeature || feature >= 0;
 		}
 	}
 	const uint32_t triangleCount = static_cast<uint32_t>(surfaceOf.size());
@@ -106,12 +117,16 @@ std::shared_ptr<const TileRayData> TileRayData::build(const std::vector<TileSurf
 
 	data->m_indices.resize(3 * static_cast<size_t>(triangleCount));
 	data->m_surface.resize(triangleCount);
+	data->m_feature.resize(anyFeature ? triangleCount : 0);
 	for (uint32_t i = 0; i < triangleCount; ++i) {
 		const uint32_t t = order[i];
 		data->m_indices[3 * i] = indices[3 * t];
 		data->m_indices[3 * i + 1] = indices[3 * t + 1];
 		data->m_indices[3 * i + 2] = indices[3 * t + 2];
 		data->m_surface[i] = surfaceOf[t];
+		if (anyFeature) {
+			data->m_feature[i] = featureOf[t];
+		}
 	}
 	data->m_nodes.shrink_to_fit();
 	return data;
@@ -194,9 +209,19 @@ bool TileRayData::intersect(const Vector3& origin, const Vector3& direction, flo
 			hit.t = t;
 			hit.normal = e1.cross(e2).normalized();
 			hit.surface = m_surface[i];
+			hit.feature = m_feature.empty() ? -1 : m_feature[i];
+			hit.hasUv = hit.surface < static_cast<int32_t>(m_surfaceUv.size()) && m_surfaceUv[hit.surface];
+			if (hit.hasUv) {
+				hit.uv = m_uv[m_indices[3 * i]] * (1.0f - u - v) + m_uv[m_indices[3 * i + 1]] * u + m_uv[m_indices[3 * i + 2]] * v;
+			}
 		}
 	}
 	return found;
+}
+
+const std::string& TileRayData::get_surface_material(int32_t surface) const {
+	static const std::string none;
+	return surface >= 0 && surface < static_cast<int32_t>(m_materials.size()) ? m_materials[surface] : none;
 }
 
 PackedVector3Array TileRayData::get_faces() const {
@@ -220,5 +245,5 @@ AABB TileRayData::get_bounds() const {
 
 int64_t TileRayData::get_memory_bytes() const {
 	return static_cast<int64_t>(m_vertices.capacity() * sizeof(Vector3) + m_indices.capacity() * sizeof(uint32_t) +
-			m_surface.capacity() * sizeof(uint16_t) + m_nodes.capacity() * sizeof(Node));
+			m_surface.capacity() * sizeof(uint16_t) + m_feature.capacity() * sizeof(int32_t) + m_uv.capacity() * sizeof(Vector2) + m_nodes.capacity() * sizeof(Node));
 }

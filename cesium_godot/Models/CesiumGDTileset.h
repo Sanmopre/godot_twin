@@ -15,13 +15,17 @@ using namespace godot;
 #endif
 
 #include "Cesium3DTilesSelection/Tileset.h"
+#include "Cesium3DTilesSelection/Tile.h"
+#include "CesiumGDModelLoader.h"
 #include <atomic>
+#include <future>
 #include <unordered_set>
 #include <memory>
 #include "Utils/TileRayData.h"
 #include "Models/TileFader.h"
 
 class RemoteAssetAccessor;
+class GodotPrepareRenderResources;
 
 
 namespace Cesium3DTilesSelection {
@@ -118,8 +122,24 @@ public:
 	bool get_build_ray_data() const;
 	/// First hit of the segment from -> to (global coordinates) with the tiles shown now (with ray data),
 	/// skipping the tiles in `exclude`. {position, normal, node (the MeshInstance3D), surface (of node's mesh),
-	/// tile} or {} for no hit.
+	/// tile, surface_material (what it is made of, glTF material extras.surface_material, or ""), uv (the texture
+	/// coordinate there, only where the material has a land-cover class map), feature (the property table's row of what was hit, e.g. a building's name and height; {} without one)}
+	/// or {} for no hit.
 	Dictionary raycast(const Vector3& from, const Vector3& to, const Array& exclude);
+
+	/// Leaves features out of the tiles, e.g. single buildings: those whose property `hidden_features_property` has one
+	/// of these values. They are neither drawn nor hit by rays or collisions, and cast no shadow. The tiles loaded
+	/// already are built again on the load workers and change together a few frames later (is_hiding_features).
+	void set_hidden_features(const PackedStringArray& values);
+	PackedStringArray get_hidden_features() const;
+	void set_hidden_features_property(const String& property);
+	String get_hidden_features_property() const;
+	/// True while loaded tiles still show the hidden features of before the last change.
+	bool is_hiding_features() const { return this->m_hiddenDirty || !this->m_rebuilds.empty(); }
+	/// The features hidden now (load workers too); null = none ever were.
+	std::shared_ptr<const HiddenFeatures> hidden_features() const { return std::atomic_load(&this->m_hidden); }
+	/// A tile was created that was built with other hidden features than those of now (main thread).
+	void hidden_features_outdated() { this->m_hiddenDirty = true; }
 
 	void set_ignore_khr_materials_unlit(bool ignore);
 
@@ -252,6 +272,22 @@ private:
 	uint64_t m_rayTargetsFrame = UINT64_MAX;
 	bool m_rayTargetsDirty = true;
 	void update_ray_targets();
+
+	String m_hiddenProperty = "ref";
+	PackedStringArray m_hiddenValues;
+	std::shared_ptr<const HiddenFeatures> m_hidden;
+	bool m_hiddenDirty = false;
+	void hidden_features_changed();
+	/// A loaded tile being built again without the hidden features. It holds the tile, so its content stays.
+	struct TileRebuild {
+		CesiumUtility::IntrusivePointer<const Cesium3DTilesSelection::Tile> tile;
+		std::future<std::unique_ptr<TileBuildData>> data;
+	};
+	std::vector<TileRebuild> m_rebuilds;
+	std::shared_ptr<GodotPrepareRenderResources> m_renderResources;
+	/// Starts the rebuilds that are due, and swaps the tiles in once all of them are done.
+	void update_hidden_features();
+	void cancel_rebuilds();
 
 	bool m_ignoreKhrMaterialsUnlit = false;
 

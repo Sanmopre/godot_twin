@@ -4,11 +4,14 @@
 #include "Cesium3DTilesSelection/IPrepareRendererResources.h"
 #include "CesiumGltf/ImageAsset.h"
 #include "../Utils/TileResourceCache.h"
+#include <memory>
 #include <string>
 #include <vector>
 
 class Cesium3DTileset;
 class Cesium3DTile;
+struct TileBuildData;
+struct TileBuildOptions;
 
 /// Main-thread render resources of a tile: the node is referenced by ID, so a
 /// node freed early (e.g. with its tileset) never leaves a dangling pointer.
@@ -98,7 +101,16 @@ public:
 		void* pLoadThreadResult,
 		void* pMainThreadResult) noexcept override;
 
+	/// How this tileset's tiles are built now (load workers too).
+	TileBuildOptions build_options() const;
+	/// Main thread: puts the content of `data` (built again, e.g. with other features hidden) in place of a tile's
+	/// node. Returns the new node, not in the tree yet; the old one is left to the caller.
+	Cesium3DTile* replace_node(TileRenderResources& resources, std::unique_ptr<TileBuildData> data, const CesiumGltf::Model* model);
+
 private:
+	/// The node of a tile, whose shared resources are added to `keys`; null when it has nothing to show.
+	Cesium3DTile* create_node(TileBuildData& data, std::vector<std::string>& keys, const CesiumGltf::Model* model);
+
 	Cesium3DTileset* m_tileset;
 	/// Shared by every tile of the tileset; lives as long as the cesium-native
 	/// tileset (which owns this object), so free() can always release into it.

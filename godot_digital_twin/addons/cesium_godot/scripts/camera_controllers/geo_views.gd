@@ -82,6 +82,11 @@ static func update(tree: SceneTree) -> void:
 			if not by_tileset.has(tileset):
 				by_tileset[tileset] = []
 			by_tileset[tileset].append(cam)
+	# The tilesets of single buildings (TileBuildings) go with the tileset they belong to
+	for companion in tree.get_nodes_in_group(TileBuildings.COMPANIONS):
+		var of = companion.get_meta(&"companion_of", null)
+		if is_instance_valid(of) and by_tileset.has(of):
+			by_tileset[companion] = by_tileset[of]
 	for tileset in by_tileset:
 		tileset.update_tileset_views(by_tileset[tileset])
 

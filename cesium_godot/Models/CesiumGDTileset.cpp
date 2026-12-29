@@ -227,6 +227,7 @@ Cesium3DTileset::Cesium3DTileset()
 
 
 Cesium3DTileset::~Cesium3DTileset() {
+	this->cancel_rebuilds();
 	if (this->m_remoteAccessor != nullptr) {
 		this->m_remoteAccessor->cancel();
 	}
@@ -418,6 +419,123 @@ bool Cesium3DTileset::get_build_ray_data() const
 	return this->m_buildRayData;
 }
 
+void Cesium3DTileset::set_hidden_features(const PackedStringArray& values)
+{
+	this->m_hiddenValues = values;
+	this->hidden_features_changed();
+}
+
+PackedStringArray Cesium3DTileset::get_hidden_features() const
+{
+	return this->m_hiddenValues;
+}
+
+void Cesium3DTileset::set_hidden_features_property(const String& property)
+{
+	this->m_hiddenProperty = property;
+	this->hidden_features_changed();
+}
+
+String Cesium3DTileset::get_hidden_features_property() const
+{
+	return this->m_hiddenProperty;
+}
+
+void Cesium3DTileset::hidden_features_changed()
+{
+	auto hidden = std::make_shared<HiddenFeatures>();
+	hidden->property = this->m_hiddenProperty.utf8().get_data();
+	for (int64_t i = 0; i < this->m_hiddenValues.size(); ++i) {
+		hidden->values.insert(this->m_hiddenValues[i].utf8().get_data());
+	}
+	const std::shared_ptr<const HiddenFeatures> before = this->hidden_features();
+	if (before != nullptr ? *before == *hidden : hidden->values.empty()) {
+		return;
+	}
+	std::atomic_store(&this->m_hidden, std::shared_ptr<const HiddenFeatures>(std::move(hidden)));
+	this->m_hiddenDirty = this->m_activeTileset != nullptr;
+}
+
+void Cesium3DTileset::cancel_rebuilds()
+{
+	for (TileRebuild& rebuild : this->m_rebuilds) {
+		rebuild.data.wait(); // the worker reads the tile's glTF
+	}
+	this->m_rebuilds.clear();
+}
+
+void Cesium3DTileset::update_hidden_features()
+{
+	using namespace Cesium3DTilesSelection;
+	auto resources_of = [](const Tile& tile) -> TileRenderResources* {
+		const TileRenderContent* content = tile.getState() == TileLoadState::Done ? tile.getContent().getRenderContent() : nullptr;
+		return content != nullptr ? static_cast<TileRenderResources*>(content->getRenderResources()) : nullptr;
+	};
+	if (!this->m_rebuilds.empty()) {
+		// Together: a building may be in several tiles
+		for (TileRebuild& rebuild : this->m_rebuilds) {
+			if (rebuild.data.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+				return;
+			}
+		}
+		for (TileRebuild& rebuild : this->m_rebuilds) {
+			std::unique_ptr<TileBuildData> data = rebuild.data.get();
+			TileRenderResources* resources = resources_of(*rebuild.tile);
+			Cesium3DTile* before = GodotPrepareRenderResources::get_tile_node(resources);
+			if (before == nullptr) {
+				continue;
+			}
+			Cesium3DTile* node = this->m_renderResources->replace_node(*resources, std::move(data), &rebuild.tile->getContent().getRenderContent()->getModel());
+			if (node == nullptr) {
+				continue;
+			}
+			const bool leaving = this->m_fader.is_fading_out(before->get_instance_id());
+			this->m_fader.cancel(before);
+			if (before->get_parent() == this) {
+				const bool visible = before->is_visible();
+				this->remove_child(before);
+				if (!leaving) {
+					const size_t hash = std::visit(CesiumVariantHash{}, rebuild.tile->getTileID());
+					this->register_tile(node, hash);
+					node->set_name(itos(hash));
+					node->set_visible(visible);
+				}
+			}
+			before->queue_free();
+		}
+		this->m_rebuilds.clear();
+		this->m_rayTargetsDirty = true;
+	}
+	if (!this->m_hiddenDirty) {
+		return;
+	}
+	this->m_hiddenDirty = false;
+	const std::shared_ptr<const HiddenFeatures> hidden = this->hidden_features();
+	for (const Tile& tile : this->m_activeTileset->loadedTiles()) {
+		Cesium3DTile* node = GodotPrepareRenderResources::get_tile_node(resources_of(tile));
+		if (node == nullptr || node->get_features() == nullptr || node->get_hidden_features() == hidden) {
+			continue;
+		}
+		if (!CesiumGDModelLoader::hides_differently(*node->get_features(), node->get_hidden_features().get(), hidden.get())) {
+			node->set_features(node->get_features(), hidden);
+			continue;
+		}
+		auto promise = std::make_shared<std::promise<std::unique_ptr<TileBuildData>>>();
+		TileRebuild rebuild;
+		rebuild.tile = &tile;
+		rebuild.data = promise->get_future();
+		const CesiumGltf::Model* model = &tile.getContent().getRenderContent()->getModel();
+		ThreadPoolTaskProcessor::shared()->startTask([promise, model, transform = tile.getTransform(), options = this->m_renderResources->build_options()]() {
+			try {
+				promise->set_value(CesiumGDModelLoader::build_tile_data(*model, transform, options));
+			} catch (...) {
+				promise->set_exception(std::current_exception());
+			}
+		});
+		this->m_rebuilds.push_back(std::move(rebuild));
+	}
+}
+
 void Cesium3DTileset::update_ray_targets()
 {
 	const uint64_t frame = Engine::get_singleton()->get_process_frames();
@@ -490,6 +608,14 @@ Dictionary Cesium3DTileset::raycast(const Vector3& from, const Vector3& to, cons
 	result["node"] = node;
 	result["surface"] = localSurface;
 	result["tile"] = tile;
+	result["surface_material"] = String::utf8(bestTarget->data->get_surface_material(best.surface).c_str());
+	if (best.hasUv) {
+		result["uv"] = best.uv;
+	}
+	const std::shared_ptr<const TileFeatures>& features = tile->get_features();
+	result["feature"] = features != nullptr && best.feature >= 0 && static_cast<size_t>(best.feature) < features->size()
+			? (*features)[best.feature].duplicate()
+			: Dictionary();
 	return result;
 }
 
@@ -662,6 +788,7 @@ void Cesium3DTileset::select_tiles(const std::vector<Cesium3DTilesSelection::Vie
 	if (this->m_activeTileset == nullptr) {
 		return;
 	}
+	this->update_hidden_features();
 	auto start = std::chrono::steady_clock::now();
 	const Cesium3DTilesSelection::ViewUpdateResult& updateResult = this->m_activeTileset->updateViewGroup(this->m_activeTileset->getDefaultViewGroup(), views);
 	this->m_frameStats.viewMs = ms_since(start);
@@ -916,6 +1043,7 @@ void Cesium3DTileset::load_tileset()
 		ERR_PRINT("[3D Tiles] Cesium3DTileset has no url set");
 		return;
 	}
+	this->cancel_rebuilds();
 	this->m_shownTiles.clear(); // the old tileset's tiles are gone
 	this->m_fader.clear();
 	this->m_rayTargets.clear();
@@ -955,6 +1083,7 @@ Cesium3DTilesSelection::TilesetExternals Cesium3DTileset::create_tileset_externa
 	auto taskProcessor = ThreadPoolTaskProcessor::shared();
 	CesiumAsync::AsyncSystem asyncSystem(taskProcessor);
 	auto renderResourcesProvider = std::make_shared<GodotPrepareRenderResources>(this);
+	this->m_renderResources = renderResourcesProvider;
 
 	Cesium3DTilesSelection::TilesetExternals result {
 		gunzipAccessor,
@@ -1131,6 +1260,13 @@ void Cesium3DTileset::_bind_methods()
 	ClassDB::bind_method(D_METHOD("get_build_ray_data"), &Cesium3DTileset::get_build_ray_data);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "build_ray_data"), "set_build_ray_data", "get_build_ray_data");
 	ClassDB::bind_method(D_METHOD("raycast", "from", "to", "exclude"), &Cesium3DTileset::raycast, DEFVAL(Array()));
+	ClassDB::bind_method(D_METHOD("set_hidden_features", "values"), &Cesium3DTileset::set_hidden_features);
+	ClassDB::bind_method(D_METHOD("get_hidden_features"), &Cesium3DTileset::get_hidden_features);
+	ADD_PROPERTY(PropertyInfo(Variant::PACKED_STRING_ARRAY, "hidden_features"), "set_hidden_features", "get_hidden_features");
+	ClassDB::bind_method(D_METHOD("set_hidden_features_property", "property"), &Cesium3DTileset::set_hidden_features_property);
+	ClassDB::bind_method(D_METHOD("get_hidden_features_property"), &Cesium3DTileset::get_hidden_features_property);
+	ADD_PROPERTY(PropertyInfo(Variant::STRING, "hidden_features_property"), "set_hidden_features_property", "get_hidden_features_property");
+	ClassDB::bind_method(D_METHOD("is_hiding_features"), &Cesium3DTileset::is_hiding_features);
 
 	ClassDB::bind_method(D_METHOD("set_ignore_khr_materials_unlit", "ignore"), &Cesium3DTileset::set_ignore_khr_materials_unlit);
 	ClassDB::bind_method(D_METHOD("get_ignore_khr_materials_unlit"), &Cesium3DTileset::get_ignore_khr_materials_unlit);

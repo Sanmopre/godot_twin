@@ -73,6 +73,19 @@ void decode_external_buffers(CesiumGltf::Model& model) {
 }
 } // namespace
 
+TileBuildOptions GodotPrepareRenderResources::build_options() const
+{
+	TileBuildOptions options;
+	options.instancing = this->m_tileset->get_instancing_mode() == Cesium3DTileset::INSTANCING_MULTIMESH;
+	options.cellSize = this->m_tileset->get_instancing_cell_size();
+	options.cache = &this->m_cache;
+	options.collisionFaces = this->m_tileset->get_create_physics_meshes();
+	options.rayData = this->m_tileset->get_build_ray_data();
+	options.lightSprites = this->m_tileset->get_light_sprites();
+	options.hidden = this->m_tileset->hidden_features();
+	return options;
+}
+
 CesiumAsync::Future<Cesium3DTilesSelection::TileLoadResultAndRenderResources> GodotPrepareRenderResources::prepareInLoadThread(const CesiumAsync::AsyncSystem& asyncSystem, Cesium3DTilesSelection::TileLoadResult&& tileLoadResult, const glm::dmat4& transform, const std::any& rendererOptions)
 {
 	// Runs on a worker thread: build plain vertex/image data only. Nodes and
@@ -81,14 +94,7 @@ CesiumAsync::Future<Cesium3DTilesSelection::TileLoadResultAndRenderResources> Go
 	void* loadResult = nullptr;
 	if (model != nullptr) {
 		decode_external_buffers(*model);
-		TileBuildOptions options;
-		options.instancing = this->m_tileset->get_instancing_mode() == Cesium3DTileset::INSTANCING_MULTIMESH;
-		options.cellSize = this->m_tileset->get_instancing_cell_size();
-		options.cache = &this->m_cache;
-		options.collisionFaces = this->m_tileset->get_create_physics_meshes();
-		options.rayData = this->m_tileset->get_build_ray_data();
-		options.lightSprites = this->m_tileset->get_light_sprites();
-		std::unique_ptr<TileBuildData> data = CesiumGDModelLoader::build_tile_data(*model, transform, options);
+		std::unique_ptr<TileBuildData> data = CesiumGDModelLoader::build_tile_data(*model, transform, this->build_options());
 		loadResult = data.release();
 	}
 	return asyncSystem.createResolvedFuture(TileLoadResultAndRenderResources{ std::move(tileLoadResult), loadResult });
@@ -100,6 +106,35 @@ void* GodotPrepareRenderResources::prepareInMainThread(Tile& tile, void* pLoadTh
 		return nullptr;
 	}
 	std::unique_ptr<TileBuildData> data(static_cast<TileBuildData*>(pLoadThreadResult));
+	const Cesium3DTilesSelection::TileRenderContent* pRenderContent = tile.getContent().getRenderContent();
+	auto resources = std::make_unique<TileRenderResources>();
+	Cesium3DTile* instance = this->create_node(*data, resources->cacheKeys, pRenderContent != nullptr ? &pRenderContent->getModel() : nullptr);
+	if (instance == nullptr) {
+		return nullptr;
+	}
+	resources->nodeId = instance->get_instance_id();
+	return resources.release();
+}
+
+Cesium3DTile* GodotPrepareRenderResources::replace_node(TileRenderResources& resources, std::unique_ptr<TileBuildData> data, const CesiumGltf::Model* model)
+{
+	std::vector<std::string> keys;
+	Cesium3DTile* instance = this->create_node(*data, keys, model);
+	if (instance == nullptr) {
+		return nullptr;
+	}
+	// The old keys only now: what both use stays in the cache
+	for (const std::string& key : resources.cacheKeys) {
+		this->m_cache.release(key);
+	}
+	resources.cacheKeys = std::move(keys);
+	resources.nodeId = instance->get_instance_id();
+	return instance;
+}
+
+Cesium3DTile* GodotPrepareRenderResources::create_node(TileBuildData& tileData, std::vector<std::string>& keys, const CesiumGltf::Model* model)
+{
+	TileBuildData* data = &tileData;
 	const auto start = std::chrono::steady_clock::now();
 	auto ms_since = [](std::chrono::steady_clock::time_point t) {
 		return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
@@ -111,7 +146,6 @@ void* GodotPrepareRenderResources::prepareInMainThread(Tile& tile, void* pLoadTh
 		~Report() { tileset->count_tile_created(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), meshMs, multimeshMs, collisionMs); }
 	} report{ this->m_tileset, start };
 
-	auto resources = std::make_unique<TileRenderResources>();
 	TileMaterialOptions materialOptions;
 	materialOptions.ignoreUnlit = this->m_tileset->get_ignore_khr_materials_unlit();
 	materialOptions.waterMaterial = this->m_tileset->get_water_material();
@@ -120,14 +154,15 @@ void* GodotPrepareRenderResources::prepareInMainThread(Tile& tile, void* pLoadTh
 	materialOptions.splitPrototypes = this->m_tileset->get_lod_fade_seconds() > 0.0;
 	materialOptions.lightSpriteShader = this->m_tileset->light_sprite_shader();
 	auto t = std::chrono::steady_clock::now();
-	std::vector<Ref<ArrayMesh>> meshes = CesiumGDModelLoader::create_tile_meshes(*data, materialOptions, this->m_cache, resources->cacheKeys);
+	std::vector<Ref<ArrayMesh>> meshes = CesiumGDModelLoader::create_tile_meshes(*data, materialOptions, this->m_cache, keys);
 	report.meshMs = ms_since(t);
 	t = std::chrono::steady_clock::now();
 	std::vector<bool> multimeshShadows;
-	std::vector<Ref<MultiMesh>> multimeshes = CesiumGDModelLoader::create_instanced_multimeshes(*data, materialOptions, this->m_cache, resources->cacheKeys, &multimeshShadows);
+	std::vector<Ref<MultiMesh>> multimeshes = CesiumGDModelLoader::create_instanced_multimeshes(*data, materialOptions, this->m_cache, keys, &multimeshShadows);
 	report.multimeshMs = ms_since(t);
-	if (meshes.empty() && multimeshes.empty()) {
-		for (const std::string& key : resources->cacheKeys) {
+	// A tile whose features are all hidden still gets a node: they may come back
+	if (meshes.empty() && multimeshes.empty() && (data->features == nullptr || data->hidden == nullptr)) {
+		for (const std::string& key : keys) {
 			this->m_cache.release(key);
 		}
 		return nullptr;
@@ -158,6 +193,10 @@ void* GodotPrepareRenderResources::prepareInMainThread(Tile& tile, void* pLoadTh
 	instance->set_original_position(data->anchorEcef);
 
 	instance->set_ray_data(std::move(data->rayData));
+	instance->set_features(data->features, data->hidden);
+	if (data->features != nullptr && data->hidden != this->m_tileset->hidden_features()) {
+		this->m_tileset->hidden_features_outdated(); // they changed while the tile was built
+	}
 	if (this->m_tileset->get_create_physics_meshes()) {
 		// From the tile mesh only: no collision for instanced content (trees)
 		t = std::chrono::steady_clock::now();
@@ -180,14 +219,10 @@ void* GodotPrepareRenderResources::prepareInMainThread(Tile& tile, void* pLoadTh
 		}
 	}
 
-	const Cesium3DTilesSelection::TileRenderContent* pRenderContent = tile.getContent().getRenderContent();
-	if (pRenderContent != nullptr) {
-		const CesiumGltf::Model& model = pRenderContent->getModel();
-		instance->add_metadata(&model, model.getExtension<CesiumGltf::ExtensionModelExtStructuralMetadata>());
+	if (model != nullptr) {
+		instance->add_metadata(model, model->getExtension<CesiumGltf::ExtensionModelExtStructuralMetadata>());
 	}
-
-	resources->nodeId = instance->get_instance_id();
-	return resources.release();
+	return instance;
 }
 
 void GodotPrepareRenderResources::free(Tile& tile, void* pLoadThreadResult, void* pMainThreadResult) noexcept

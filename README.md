@@ -81,6 +81,7 @@ godot --headless --path . --script res://tests/test_multiview.gd   # multi-view 
 godot --headless --path . --script res://tests/test_lod_fade.gd    # soft changes between levels of detail
 godot --headless --path . --script res://tests/test_night_lamps.gd  # street lamps at night
 godot --headless --path . --script res://tests/test_packed_pieces.gd  # pieces shared by tiles, in packed files
+godot --headless --path . --script res://tests/test_tile_buildings.gd  # which building a ray hits, damaged buildings
 godot --headless --path . --script res://tests/test_eye_adaptation.gd  # brightness does not flicker with slow frames
 godot --path . res://scenes/multiview_demo.tscn                     # multi-view demo
 ```
@@ -389,6 +390,29 @@ With `build_ray_data` on, each tile's triangles and a BVH are built on the load 
 It gives the same hits as the physics shapes without their main-thread cost, which caused load hitches; use it for
 height-above-terrain and line-of-sight queries. `Cesium3DTile.get_ray_faces()` returns a tile's triangles from the same
 data. `GeoCamera.terrain_floor` and the ocean's ShoreField use it when it is on.
+
+Besides the place, a hit has the `node` and `surface`, and what the tile knows about it:
+
+- `surface_material`: the material's `surface_material` (glTF extras), e.g. `"asphalt"`;
+- `uv`: only on terrain with a map of land-cover classes (material meta `landcover_class_texture`);
+- `feature`: the properties of the feature hit (`EXT_mesh_features` or `EXT_instance_features` with `EXT_structural_metadata`), e.g. a
+  building's `ref`, `name` and `height`.
+
+## Single buildings: identity and damage
+
+Tilesets with detailed districts ([spain_tileset_generator](https://github.com/Sanmopre/spain_tileset_generator)) know their buildings one by one, and
+have damaged and collapsed versions of them. Add a **TileBuildings** node and set its `tileset`:
+
+```gdscript
+var ref := TileBuildings.ref_of_hit(tileset.raycast(from, to))   # which building is it?
+print(buildings.get_building(ref))                               # name, use, height, floors, year, state, place
+buildings.set_state(ref, "collapsed")                            # "damaged", "intact"
+```
+
+`building_at()` and `buildings_near()` find buildings by place, without loaded tiles. A state is a tileset of its own, added next to the tileset when it is
+asked for (`companion_added`; GeoViews loads it for the cameras of the tileset), and the intact building is left out with
+`Cesium3DTileset.hidden_features`: the values of `hidden_features_property` (`"ref"`) that tiles do not show, nor cast shadows or meet rays with. The
+loaded tiles are built again on the workers and change over together, in the same frame as the new building appears.
 
 ## Road traffic (optional module)
 

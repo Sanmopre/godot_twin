@@ -5,6 +5,7 @@
 
 #if defined(CESIUM_GD_EXT)
 #include <godot_cpp/variant/aabb.hpp>
+#include <godot_cpp/variant/vector2.hpp>
 #include <godot_cpp/variant/vector3.hpp>
 #include <godot_cpp/variant/packed_vector3_array.hpp>
 using namespace godot;
@@ -15,6 +16,7 @@ using namespace godot;
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 struct TileSurfaceData;
@@ -23,6 +25,9 @@ struct TileRayHit {
 	float t = 0.0f;  // along the ray: origin + direction * t
 	Vector3 normal;  // face normal (tile-local, unit length, either side)
 	int32_t surface = -1; // drawn surface index: the k-th tile surface with vertices and indices
+	bool hasUv = false;
+	Vector2 uv; // texture coordinate there, for surfaces with TileSurfaceData::rayUv
+	int32_t feature = -1; // the triangle's feature (TileSurfaceData::features), -1 = none
 };
 
 class TileRayData {
@@ -38,6 +43,8 @@ public:
 	PackedVector3Array get_faces() const;
 	int64_t get_triangle_count() const { return static_cast<int64_t>(m_surface.size()); }
 	int64_t get_memory_bytes() const;
+	/// What a drawn surface (TileRayHit::surface) is made of, or "".
+	const std::string& get_surface_material(int32_t surface) const;
 
 private:
 	struct Node {
@@ -49,5 +56,9 @@ private:
 	std::vector<Vector3> m_vertices;
 	std::vector<uint32_t> m_indices;  // 3 per triangle, in BVH order
 	std::vector<uint16_t> m_surface;  // per triangle, in BVH order
+	std::vector<int32_t> m_feature;   // per triangle, in BVH order; empty when no triangle has one
+	std::vector<Vector2> m_uv;        // per vertex; empty when no surface has rayUv
+	std::vector<bool> m_surfaceUv;    // per surface
+	std::vector<std::string> m_materials; // per surface
 	std::vector<Node> m_nodes;
 };
