@@ -129,6 +129,12 @@ public:
 	/// or {} for no hit.
 	Dictionary raycast(const Vector3& from, const Vector3& to, const Array& exclude);
 
+	/// What the tiles bring along for the lights at night (Loader/TileNightData.h), for pictures and meshes without it.
+	/// find_glass: {share: of the picture that is window panes, mask: Image or null}. find_lamps: {bounds: AABB, pieces: six
+	/// numbers for each piece of the mesh, its middle and its size along x, up and z}.
+	static Dictionary find_glass(const Ref<Image>& picture);
+	static Dictionary find_lamps(const PackedVector3Array& vertices, const PackedInt32Array& indices, const Vector3& up);
+
 	/// Leaves features out of the tiles, e.g. single buildings: those whose property `hidden_features_property` has one
 	/// of these values. They are neither drawn nor hit by rays or collisions, and cast no shadow. The tiles loaded
 	/// already are built again on the load workers and change together a few frames later (is_hiding_features).

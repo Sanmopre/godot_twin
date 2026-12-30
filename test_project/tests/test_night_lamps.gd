@@ -60,7 +60,7 @@ func _count(fade: float, post: String) -> void:
 		await process_frame
 	var what := "post of %s, lod_fade_seconds %.1f" % [post, fade]
 	_check(lights.lamp_count == PLACES.size(), "%s: %d lamps" % [what, lights.lamp_count])
-	_check(lights._lamp_lit_materials.size() == 1, "%s: the bulb is the light" % what)
+	_check(lights.glow.lamp_material_count() == 1, "%s: the bulb is the light" % what)
 	scene.queue_free()
 	await process_frame
 

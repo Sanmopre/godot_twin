@@ -17,6 +17,16 @@ bool is_lamp(const std::string& surfaceMaterial);
 /// square of 8 x 8 texels is mostly glass, there are no windows in it. Then, or below 1 %, there is no mask.
 TileGlass find_glass(const Ref<Image>& picture);
 
+/// The lamps in a mesh of triangles.
+struct TileLamps {
+	AABB bounds;
+	PackedFloat32Array pieces; // of each: its middle, and its size in upright axes (x, up, z)
+};
+
+/// The boxes of the pieces of a mesh, which are at least 35 cm apart. `up`: away from the Earth, in the axes of the vertices.
+/// Without indices, every three vertices are a triangle.
+TileLamps find_lamps(const PackedVector3Array& vertices, const PackedInt32Array& indices, const Vector3& up);
+
 /// Fills TileSurfaceData::lampBounds and lampPieces of the surfaces made of lamps. `up`: away from the Earth, in the axes of
 /// the vertices.
 void measure_lamps(std::vector<TileSurfaceData>& surfaces, const Vector3& up);

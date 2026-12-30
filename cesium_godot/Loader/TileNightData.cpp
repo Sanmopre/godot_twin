@@ -92,43 +92,54 @@ TileGlass find_glass(const Ref<Image>& picture) {
 	return result;
 }
 
-void measure_lamps(std::vector<TileSurfaceData>& surfaces, const Vector3& up) {
-	const Basis upright(Quaternion(up, Vector3(0, 1, 0))); // turns the surface so that Y is up
+TileLamps find_lamps(const PackedVector3Array& vertices, const PackedInt32Array& indices, const Vector3& up) {
+	TileLamps result;
+	if (vertices.is_empty()) {
+		return result;
+	}
+	const Basis upright(Quaternion(up, Vector3(0, 1, 0))); // turns the mesh so that Y is up
 	const Basis back = upright.inverse();
+	const Vector3* v = vertices.ptr();
+	result.bounds = AABB(v[0], Vector3());
+	for (int64_t i = 1; i < vertices.size(); ++i) {
+		result.bounds.expand_to(v[i]);
+	}
+	std::vector<AABB> pieces;
+	const int32_t* idx = indices.ptr();
+	const int64_t count = indices.is_empty() ? vertices.size() : indices.size();
+	auto corner = [&](int64_t i) { return upright.xform(v[indices.is_empty() ? i : idx[i]]); };
+	for (int64_t t = 0; t + 2 < count; t += 3) {
+		AABB triangle(corner(t), Vector3());
+		triangle.expand_to(corner(t + 1));
+		triangle.expand_to(corner(t + 2));
+		// (the triangles of a piece follow each other: the last piece found is asked first)
+		auto piece = std::find_if(pieces.rbegin(), pieces.rend(), [&](const AABB& box) { return box.grow(PIECE_GAP).intersects(triangle); });
+		if (piece != pieces.rend()) {
+			piece->merge_with(triangle);
+		} else {
+			pieces.push_back(triangle);
+		}
+	}
+	result.pieces.resize(static_cast<int64_t>(pieces.size()) * 6);
+	float* out = result.pieces.ptrw();
+	for (const AABB& piece : pieces) {
+		const Vector3 centre = back.xform(piece.get_center());
+		for (const real_t value : { centre.x, centre.y, centre.z, piece.size.x, piece.size.y, piece.size.z }) {
+			*out++ = static_cast<float>(value);
+		}
+	}
+	return result;
+}
+
+void measure_lamps(std::vector<TileSurfaceData>& surfaces, const Vector3& up) {
 	for (TileSurfaceData& surface : surfaces) {
 		if (surface.materialIndex < 0 || !is_lamp(surface.surfaceMaterial) || surface.lightSprites || surface.vertices.is_empty() ||
 				surface.primitiveType != Mesh::PRIMITIVE_TRIANGLES) {
 			continue;
 		}
-		const Vector3* v = surface.vertices.ptr();
-		AABB bounds(v[0], Vector3());
-		for (int64_t i = 1; i < surface.vertices.size(); ++i) {
-			bounds.expand_to(v[i]);
-		}
-		surface.lampBounds = bounds;
-		// The boxes of its pieces, which are at least PIECE_GAP apart. The triangles of a piece follow each other: the last
-		// piece found is asked first
-		std::vector<AABB> pieces;
-		const int32_t* idx = surface.indices.ptr();
-		for (int64_t t = 0; t + 2 < surface.indices.size(); t += 3) {
-			AABB triangle(upright.xform(v[idx[t]]), Vector3());
-			triangle.expand_to(upright.xform(v[idx[t + 1]]));
-			triangle.expand_to(upright.xform(v[idx[t + 2]]));
-			auto piece = std::find_if(pieces.rbegin(), pieces.rend(), [&](const AABB& box) { return box.grow(PIECE_GAP).intersects(triangle); });
-			if (piece != pieces.rend()) {
-				piece->merge_with(triangle);
-			} else {
-				pieces.push_back(triangle);
-			}
-		}
-		surface.lampPieces.resize(static_cast<int64_t>(pieces.size()) * 6);
-		float* out = surface.lampPieces.ptrw();
-		for (const AABB& piece : pieces) {
-			const Vector3 centre = back.xform(piece.get_center());
-			for (const real_t value : { centre.x, centre.y, centre.z, piece.size.x, piece.size.y, piece.size.z }) {
-				*out++ = static_cast<float>(value);
-			}
-		}
+		TileLamps lamps = find_lamps(surface.vertices, surface.indices, up);
+		surface.lampBounds = lamps.bounds;
+		surface.lampPieces = std::move(lamps.pieces);
 	}
 }
 

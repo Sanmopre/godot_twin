@@ -43,7 +43,7 @@ func _exit_tree() -> void:
 
 ## TileBuildings has added a tileset for the state of a building.
 func companion_added(companion: Cesium3DTileset) -> void:
-	if companion.get_meta(&"companion_of", null) == _of:
+	if companion.has_meta(&"companion_of") and companion.get_meta(&"companion_of") == _of:
 		_listen(companion)
 
 

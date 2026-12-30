@@ -34,11 +34,8 @@ func _run() -> void:
 
 
 func _test_code() -> void:
-	var code := "shader_type spatial;\nvoid vertex() {\n\tif (true) { UV = UV; }\n}\nvoid fragment() {\n}\n"
-	var out := Shaders.with_wind(code, true)
-	_check(out.contains("plant_wind_bend(VERTEX, NORMAL, CUSTOM1, MODEL_MATRIX, 1.0)") and out.rfind("CUSTOM1") < out.find("void fragment()"), "code goes into vertex()")
-	_check(Shaders.with_wind(code, false).contains("MODEL_MATRIX, 0.0)"), "wood does not flutter")
-	_check(Shaders.with_wind(out, true) == "", "code is added once")
+	_check(Shaders.lines(true).vertex.contains("plant_wind_bend(VERTEX, NORMAL, CUSTOM1, MODEL_MATRIX, 1.0)"), "leaves flutter")
+	_check(Shaders.lines(false).vertex.contains("MODEL_MATRIX, 0.0)"), "wood does not")
 
 
 func _test_clock() -> void:

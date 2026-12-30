@@ -129,7 +129,7 @@ static func is_part_of(of: Node, node: Node) -> bool:
 	var parent := node.get_parent()
 	while parent != null and not parent is Cesium3DTileset:
 		parent = parent.get_parent()
-	return parent != null and parent.get_meta(&"companion_of", null) == of
+	return parent != null and parent.has_meta(&"companion_of") and parent.get_meta(&"companion_of") == of
 
 
 # --- States -----------------------------------------------------------------------------------------------------------

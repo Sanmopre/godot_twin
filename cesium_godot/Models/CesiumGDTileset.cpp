@@ -32,6 +32,7 @@
 #include <godot_cpp/classes/shader_material.hpp>
 #include "../CesiumGDModelLoader.h"
 #include "../Loader/TileLights.h"
+#include "../Loader/TileNightData.h"
 #include <algorithm>
 
 #if defined(CESIUM_GD_EXT)
@@ -582,6 +583,22 @@ void Cesium3DTileset::update_ray_tree()
 		}
 	}
 	this->m_rayTree.build(std::move(tiles));
+}
+
+Dictionary Cesium3DTileset::find_glass(const Ref<Image>& picture) {
+	const TileGlass glass = tile_loader::find_glass(picture);
+	Dictionary result;
+	result["share"] = std::max(glass.share, 0.0f);
+	result["mask"] = glass.mask;
+	return result;
+}
+
+Dictionary Cesium3DTileset::find_lamps(const PackedVector3Array& vertices, const PackedInt32Array& indices, const Vector3& up) {
+	const tile_loader::TileLamps lamps = tile_loader::find_lamps(vertices, indices, up);
+	Dictionary result;
+	result["bounds"] = lamps.bounds;
+	result["pieces"] = lamps.pieces;
+	return result;
 }
 
 Dictionary Cesium3DTileset::raycast(const Vector3& from, const Vector3& to, const Array& exclude)
@@ -1313,6 +1330,8 @@ void Cesium3DTileset::_bind_methods()
 	ClassDB::bind_method(D_METHOD("set_build_ray_data", "build"), &Cesium3DTileset::set_build_ray_data);
 	ClassDB::bind_method(D_METHOD("get_build_ray_data"), &Cesium3DTileset::get_build_ray_data);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "build_ray_data"), "set_build_ray_data", "get_build_ray_data");
+	ClassDB::bind_static_method("Cesium3DTileset", D_METHOD("find_glass", "picture"), &Cesium3DTileset::find_glass);
+	ClassDB::bind_static_method("Cesium3DTileset", D_METHOD("find_lamps", "vertices", "indices", "up"), &Cesium3DTileset::find_lamps);
 	ClassDB::bind_method(D_METHOD("raycast", "from", "to", "exclude"), &Cesium3DTileset::raycast, DEFVAL(Array()));
 	ClassDB::bind_method(D_METHOD("set_hidden_features", "values"), &Cesium3DTileset::set_hidden_features);
 	ClassDB::bind_method(D_METHOD("get_hidden_features"), &Cesium3DTileset::get_hidden_features);
