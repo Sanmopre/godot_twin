@@ -95,14 +95,16 @@ func _test_areas() -> void:
 
 
 func _test_code() -> void:
-	var code := "shader_type spatial;\nvoid fragment() {\n\tif (true) { ALBEDO = vec3(1.0); }\n}\nvoid light() {\n}\n"
-	var out := Shaders.with_weather(code, false)
-	_check(out.contains("gw_white") and out.rfind("gw_white") < out.find("void light()"), "code goes into fragment()")
+	var plain := Shaders.SurfaceShader.Kind.new(StandardMaterial3D.new())
+	var out: String = Shaders.lines(plain, false).fragment
 	_check(not out.contains("ALPHA") and not out.contains("NORMAL_MAP_DEPTH") and not out.contains("BACKLIGHT"),
 			"nothing is written that the material did not write (it would change how it is drawn)")
-	_check(Shaders.with_weather(code, true).contains("ALPHA *="), "snow hides a blended picture")
-	_check(Shaders.with_weather(out, false) == "", "code is added once")
-	_check(Shaders.with_weather("shader_type spatial;\nrender_mode unshaded;\nvoid fragment() {\n}\n", false) == "", "unshaded is left alone")
+	_check(Shaders.lines(plain, true).fragment.contains("ALPHA *="), "snow hides a blended picture")
+	var weather := GroundWeather.new()
+	var unlit := StandardMaterial3D.new()
+	unlit.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_check(weather.material_lines(Shaders.SurfaceShader.Kind.new(unlit), "") == null, "unshaded is left alone")
+	weather.free()
 	for word in ["SIEVE", "FILM_ALPHA", "FLATTEN_", "_SNOW"]:
 		_check(not out.contains(word), "no %s left in it" % word)
 

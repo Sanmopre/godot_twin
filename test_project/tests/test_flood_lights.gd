@@ -21,23 +21,23 @@ func _run() -> void:
 	node.mesh = mesh
 	root.add_child(node)
 	var lights := NightLights.new()
-	lights._add_floods(node)
-	var found := lights._floods
+	lights.lanterns.add_floods(node)
+	var found := lights.lanterns.floods
 	_check(found.size() == 2, "one light for each mast: %d" % found.size())
 	if found.size() == 2:
 		_check(found[0].position.distance_to(Vector3(0, 24.333, 0) + out * 1.2) < 0.01, "just before the middle of its lamps: %s" % found[0].position)
 		_check((-found[0].basis.z).distance_to(out) < 0.01, "shines the way the lenses face: %s" % -found[0].basis.z)
 		_check((-found[1].basis.z).distance_to(Vector3.DOWN) < 0.01, "lamps to both sides: straight down: %s" % -found[1].basis.z)
 		lights.night = 1.0
-		lights._update_floods(1.0e-9)
+		lights.lanterns.update(1.0e-9)
 		_check(found[0].visible and is_equal_approx(found[0].light_energy, lights.flood_intensity * 1.0e-9), "lit at night")
-		lights._update_floods(1.0e6)
+		lights.lanterns.update(1.0e6)
 		_check(is_equal_approx(found[0].light_energy, lights.flood_pool_max_display * 625.0), "and never glaring")
 		lights.night = 0.0
-		lights._update_floods(1.0)
+		lights.lanterns.update(1.0)
 		_check(not found[0].visible, "off by day")
-	lights._add_floods(node)
-	_check(lights._floods.size() == found.size(), "a node is looked at once")
+	lights.lanterns.add_floods(node)
+	_check(lights.lanterns.floods.size() == found.size(), "a node is looked at once")
 	lights.free()
 	print("[flood lights] %s" % ("PASS" if _failures.is_empty() else "FAIL: " + ", ".join(_failures)))
 	quit(0 if _failures.is_empty() else 1)

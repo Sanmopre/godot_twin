@@ -12,6 +12,7 @@ extends Node
 ##   shapes know the plants at rest.
 
 const Shaders := preload("plant_wind_shaders.gd")
+const SurfaceShader := preload("surface_shader.gd")
 
 @export var atmosphere: Atmosphere
 @export var georeference: Node3D
@@ -131,8 +132,8 @@ func material_key(m: BaseMaterial3D) -> String:
 	return ["", "wood", "leaves"][clampi(int(m.get_meta(&"plant", 0)), 0, 2)]
 
 
-func patch_material_code(code: String, key: String) -> String:
-	return Shaders.with_wind(code, key == "leaves") if key != "" else ""
+func material_lines(_kind: SurfaceShader.Kind, key: String) -> SurfaceShader.Lines:
+	return Shaders.lines(key == "leaves") if key != "" else null
 
 
 func material_patched(_m: BaseMaterial3D) -> void:

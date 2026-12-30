@@ -13,8 +13,6 @@ using namespace godot;
 
 class Cesium3DTileset;
 
-// Not a fan of OOP, but, oh well
-
 class GeoreferencedMesh : public MeshInstance3D {
 	GDCLASS(GeoreferencedMesh, MeshInstance3D)
 
@@ -47,14 +45,14 @@ public:
 	
 	CesiumGeoreference* get_georeference() const;
 	
-	// void set_ecef_position(const Vector3& position);
-
 
 protected:
 	/// ECEF position of the node's origin (double precision)
 	glm::dvec3 m_originalPosition{};
 
 	glm::dvec3 current_origin_ecef() const;
+	/// After a change of m_originalPosition from outside.
+	void moved();
 
 	Cesium3DTileset* m_tileset = nullptr;
 

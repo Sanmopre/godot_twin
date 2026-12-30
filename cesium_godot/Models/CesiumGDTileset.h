@@ -11,6 +11,7 @@
 #include <godot_cpp/variant/callable.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
+#include <godot_cpp/variant/typed_array.hpp>
 using namespace godot;
 #endif
 
@@ -22,7 +23,7 @@ using namespace godot;
 #include <unordered_set>
 #include <memory>
 #include "Utils/TileLightState.h"
-#include "Utils/TileRayData.h"
+#include "Utils/TileRayTree.h"
 #include "Models/TileFader.h"
 
 class RemoteAssetAccessor;
@@ -109,6 +110,10 @@ public:
 	/// Downloads and cache of a tileset from the web; empty for a local one.
 	Dictionary get_stream_stats() const;
 
+	/// @brief What the loaded tiles (shown or kept for later) hold in main memory: tiles, gltf_buffer_bytes, gltf_image_bytes
+	/// (each picture once), ray_bytes, and counted_bytes, what maximum_cached_megabytes is compared with. Godot's own memory and that of the graphics card are not in it.
+	Dictionary get_memory_stats() const;
+
 	void set_generate_missing_normals_smooth(bool shouldGenerate);
 
 	bool get_generate_missing_normals_smooth() const;
@@ -124,9 +129,15 @@ public:
 	/// First hit of the segment from -> to (global coordinates) with the tiles shown now (with ray data),
 	/// skipping the tiles in `exclude`. {position, normal, node (the MeshInstance3D), surface (of node's mesh),
 	/// tile, surface_material (what it is made of, glTF material extras.surface_material, or ""), uv (the texture
-	/// coordinate there, only where the material has a land-cover class map), feature (the property table's row of what was hit, e.g. a building's name and height; {} without one)}
+	/// coordinate there, only where the material has a land-cover class map), landcover_class (the class of that map there), feature (the property table's row of what was hit, e.g. a building's name and height; {} without one)}
 	/// or {} for no hit.
 	Dictionary raycast(const Vector3& from, const Vector3& to, const Array& exclude);
+
+	/// What the tiles bring along for the lights at night (Loader/TileNightData.h), for pictures and meshes without it.
+	/// find_glass: {share: of the picture that is window panes, mask: Image or null}. find_lamps: {bounds: AABB, pieces: six
+	/// numbers for each piece of the mesh, its middle and its size along x, up and z}.
+	static Dictionary find_glass(const Ref<Image>& picture);
+	static Dictionary find_lamps(const PackedVector3Array& vertices, const PackedInt32Array& indices, const Vector3& up);
 
 	/// Leaves features out of the tiles, e.g. single buildings: those whose property `hidden_features_property` has one
 	/// of these values. They are neither drawn nor hit by rays or collisions, and cast no shadow. The tiles loaded
@@ -145,8 +156,6 @@ public:
 	void set_ignore_khr_materials_unlit(bool ignore);
 
 	bool get_ignore_khr_materials_unlit() const;
-
-	bool get_show_hierarchy() const;
 
 	enum InstancingMode {
 		INSTANCING_MULTIMESH = 0, // one shared mesh per model, MultiMesh per cell
@@ -205,8 +214,6 @@ public:
 	Ref<Shader> light_lamp_shader();
 	const TileLightState& light_state() const { return m_lightState; }
 
-	void set_show_hierarchy(bool show);
-
 #pragma endregion
 
 	/// Selects and shows tiles for one camera (the viewport's current camera FOV, placed at
@@ -230,11 +237,18 @@ public:
 
 	void set_debug_boundig_volumes_func(const Callable& onTileDrawn);
 	
+	/// True once everything a view of this tileset needed has been loaded, for the first time.
 	bool is_initial_loading_finished() const;
 
 
-	void free_tile(Cesium3DTile* tileInstance, uint64_t tileHash);
-	
+	/// The tiles in the scene now, those that are fading out too. tile_shown and tile_hidden tell of every change.
+	TypedArray<Cesium3DTile> get_shown_tiles() const;
+	/// A number that changes whenever other tiles are shown (or one of them is replaced or moved).
+	int64_t get_tiles_revision() const { return static_cast<int64_t>(this->m_tilesRevision); }
+	void tiles_changed() { this->m_tilesRevision++; }
+	/// Waits at most `seconds` for the tiles that were loading when their tileset went (when the extension ends).
+	static void finish_retired(double seconds);
+
 	bool is_georeferenced(CesiumGeoreference** outRef) const;
 
 	void move_origin(const glm::dvec3& ecefOrigin);
@@ -244,6 +258,7 @@ public:
 	CesiumGeoreference* get_georeference_node() const;
 	
 	void _enter_tree() override;
+	void _exit_tree() override;
 
 	PackedStringArray _get_configuration_warnings() const override;
 
@@ -251,7 +266,10 @@ private:
 	void ensure_tileset_loaded(bool isGeoreferenced);
 	void select_tiles(const std::vector<Cesium3DTilesSelection::ViewState>& views);
 
-	void recreate_tileset();
+	/// Takes all tiles away and forgets the tileset; the next update loads the one at `url`.
+	void unload_tileset();
+	/// The part of it that needs no node: what is loading finishes elsewhere (finish_retired).
+	void release_tileset();
 
 	void load_tileset();
 
@@ -268,35 +286,25 @@ private:
 
 	void despawn_tile(const Cesium3DTilesSelection::Tile& tile);
 
-	void despawn_tile_deferred(const Cesium3DTilesSelection::Tile& tile);
-
-	bool try_get_tile_from_instance_id(const ObjectID& objectId, Cesium3DTile** outNode);
-
-	void process_tile_chunk(const std::vector<Cesium3DTilesSelection::Tile*>& tilesView, int32_t offset, int32_t size);
-
-	void register_tile(Cesium3DTile *instance, size_t hash);
+	/// Every tile enters and leaves the scene through these two: they tell the others (tile_shown, tile_hidden).
+	void show_tile(Cesium3DTile* node, const Cesium3DTilesSelection::Tile& tile);
+	void hide_tile(Cesium3DTile* node);
+	/// The ECEF position of the tileset space's (0, 0, 0).
+	glm::dvec3 tiles_origin() const;
 
 	
 	std::unique_ptr<Cesium3DTilesSelection::Tileset> m_activeTileset = nullptr;
 
 
-	OpaqueTilesetOptions* m_tilesetConfig;
+	std::unique_ptr<OpaqueTilesetOptions> m_tilesetConfig;
 
 	bool m_createPhysicsMeshes = true;
 	bool m_buildRayData = false;
-	/// The shown tiles with ray data, in tileset space; rebuilt at the first raycast of a frame, or after the
-	/// tiles changed or moved.
-	struct RayTarget {
-		Cesium3DTile* tile = nullptr;
-		uint64_t id = 0;
-		std::shared_ptr<const TileRayData> data;
-		Transform3D toLocal;
-		bool translationOnly = true;
-	};
-	std::vector<RayTarget> m_rayTargets;
-	uint64_t m_rayTargetsFrame = UINT64_MAX;
-	bool m_rayTargetsDirty = true;
-	void update_ray_targets();
+	/// Counts the changes of the tiles shown; the ray tree is built again at the first raycast after one.
+	uint64_t m_tilesRevision = 0;
+	uint64_t m_rayTreeRevision = UINT64_MAX;
+	TileRayTree m_rayTree;
+	void update_ray_tree();
 
 	String m_hiddenProperty = "ref";
 	PackedStringArray m_hiddenValues;
@@ -340,8 +348,6 @@ private:
 
 
 	bool m_initialLoadingFinished;
-
-	bool m_showHierarchy = false;
 
 	// Last reported traversal stats: rendered, visited, culled
 	uint32_t m_lastStats[3] = { UINT32_MAX, UINT32_MAX, UINT32_MAX };

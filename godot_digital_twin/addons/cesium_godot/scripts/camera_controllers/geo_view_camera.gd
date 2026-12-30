@@ -23,9 +23,6 @@ extends Camera3D
 ## and the exposure are computed for the origin: cameras far from it or at very different
 ## heights see the origin's sky.
 
-const WGS84_A := 6378137.0
-const WGS84_E2 := 0.00669437999014
-
 enum FrustumMode {
 	## Camera3D's own projection (fov, keep_aspect, or orthogonal).
 	SYMMETRIC,
@@ -217,26 +214,10 @@ func _check_aspect() -> void:
 			name, size.x / size.y, wanted, "bottom/top" if keep_aspect == KEEP_WIDTH else "left/right"])
 
 
+## Latitude, longitude (degrees) and ellipsoid height (metres) to ECEF (metres), and back.
 static func lla_to_ecef(lat_deg: float, lon_deg: float, h: float) -> PackedFloat64Array:
-	var lat := deg_to_rad(lat_deg)
-	var lon := deg_to_rad(lon_deg)
-	var n := WGS84_A / sqrt(1.0 - WGS84_E2 * sin(lat) * sin(lat))
-	return PackedFloat64Array([(n + h) * cos(lat) * cos(lon), (n + h) * cos(lat) * sin(lon),
-			(n * (1.0 - WGS84_E2) + h) * sin(lat)])
+	return CesiumGeoreference.lla_to_ecef(lat_deg, lon_deg, h)
 
 
-## ECEF (metres) to latitude, longitude (degrees) and ellipsoid height (metres).
 static func ecef_to_lla(x: float, y: float, z: float) -> PackedFloat64Array:
-	var p := sqrt(x * x + y * y)
-	var lon := atan2(y, x)
-	var lat := atan2(z, p * (1.0 - WGS84_E2))
-	var h := 0.0
-	for i in 5:
-		var s := sin(lat)
-		var n := WGS84_A / sqrt(1.0 - WGS84_E2 * s * s)
-		if absf(cos(lat)) > 1e-9:
-			h = p / cos(lat) - n
-		else:
-			h = absf(z) - n * (1.0 - WGS84_E2)
-		lat = atan2(z, p * (1.0 - WGS84_E2 * n / (n + h)))
-	return PackedFloat64Array([rad_to_deg(lat), rad_to_deg(lon), h])
+	return CesiumGeoreference.ecef_to_lla(x, y, z)

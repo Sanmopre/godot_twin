@@ -1,6 +1,6 @@
 [gd_scene format=3]
 
-[ext_resource type="Script" path="res://addons/cesium_godot/scripts/camera_controllers/CesiumDynamicCamera.gd" id="1_7w083"]
+[ext_resource type="Script" path="res://addons/cesium_godot/scripts/camera_controllers/geo_camera.gd" id="1_7w083"]
 
 [sub_resource type="ProceduralSkyMaterial" id="ProceduralSkyMaterial_ky1ok"]
 
@@ -13,28 +13,32 @@ sky = SubResource("Sky_1n0vj")
 ambient_light_source = 3
 tonemap_mode = 2
 
-[node name="LocalTilesetDemo" type="Node3D" unique_id=1877899442]
+[node name="LocalTilesetDemo" type="Node3D" unique_id=1158415320]
 
-[node name="WorldEnvironment" type="WorldEnvironment" parent="." unique_id=799718752]
+[node name="WorldEnvironment" type="WorldEnvironment" parent="." unique_id=1100116089]
 environment = SubResource("Environment_yvbta")
 
-[node name="Sun" type="DirectionalLight3D" parent="." unique_id=583093986]
+[node name="Sun" type="DirectionalLight3D" parent="." unique_id=2102531519]
 transform = Transform3D(0.81915206, -0.46984634, 0.32898995, 0, 0.57357645, 0.81915206, -0.57357645, -0.6710101, 0.46984634, 0, 0, 0)
 shadow_enabled = true
 
-[node name="CesiumGeoreference" type="CesiumGeoreference" parent="." unique_id=1991285984]
-ecefX = -1270657.3258511694
-ecefY = -4745371.060499523
-ecefZ = 4056822.014584779
-latitude = 39.73920000000096
+[node name="CesiumGeoreference" type="CesiumGeoreference" parent="." unique_id=812272541]
+ecefX = -1270657.324692345
+ecefY = -4745371.056171806
+ecefZ = 4056822.0290624406
+latitude = 39.7392
 longitude = -104.9903
-altitude = 1660.0000000186265
+altitude = 1659.9999999978293
 transform = Transform3D(0.9659696, -0.25865552, 0, -0.19889621, -0.74279374, 0.63929474, -0.16535711, -0.6175393, -0.7689618, 0, 0, 0)
 
-[node name="SampleCityTileset" type="Cesium3DTileset" parent="CesiumGeoreference" unique_id=1509556752]
+[node name="SampleCityTileset" type="Cesium3DTileset" parent="CesiumGeoreference" unique_id=1678980714]
 url = "res://tilesets/sample_city/tileset.json"
 
-[node name="CesiumDynamicCam" type="Camera3D" parent="." unique_id=1221551428 node_paths=PackedStringArray("globe_node", "tilesets")]
+[node name="GeoCamera" type="Camera3D" parent="." unique_id=78966150 node_paths=PackedStringArray("georeference")]
+near = 1.0
+far = 3000000.0
 script = ExtResource("1_7w083")
-globe_node = NodePath("../CesiumGeoreference")
-tilesets = [NodePath("../CesiumGeoreference/SampleCityTileset")]
+georeference = NodePath("../CesiumGeoreference")
+latitude = 39.7392
+longitude = -104.9903
+height = 1660.0

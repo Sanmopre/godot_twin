@@ -11,9 +11,6 @@
 #include <godot_cpp/templates/vector.hpp>
 using namespace godot;
 
-namespace godot {
-	class MeshInstance;
-}
 #elif defined(CESIUM_GD_MODULE)
 #include <scene/3d/visual_instance_3d.h>
 #include <scene/resources/mesh.h>
@@ -27,9 +24,6 @@ class MeshInstance3D;
 #include "Utils/TileResourceCache.h"
 #include <memory>
 #include "CesiumGltf/Model.h"
-#include <CesiumGltfReader/GltfReader.h>
-
-
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/variant/packed_color_array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
@@ -85,6 +79,12 @@ struct TileSurfaceData {
 	bool rayOnly = false;
 	/// Its ray data keeps the texture coordinates (materials with a land-cover class map).
 	bool rayUv = false;
+	/// The land-cover classes (one byte a texel) of a surface with rayUv, for its ray data.
+	Ref<Image> classImage;
+	/// Lamps (surface material "light"): the bounds of the surface, and of each piece of it (6 numbers: its centre, and its
+	/// size east-west, upwards and north-south with the surface standing upright). For NightLights, see measure_lamps.
+	AABB lampBounds;
+	PackedFloat32Array lampPieces;
 	/// TileMaterialData::surfaceMaterial of its material.
 	std::string surfaceMaterial;
 	/// Light materials that behave (TileMaterialData::behaves) and light sprites: the up direction (away from the Earth)
@@ -224,6 +224,8 @@ struct TileBuildData {
 	/// Indexed like the glTF images (null if unused). Also null when the image
 	/// already had a shared texture when the tile was built.
 	std::vector<Ref<Image>> images;
+	/// The window panes in the pictures of facades, indexed like the images (or empty).
+	std::vector<TileGlass> glass;
 	/// Keeps the converted images shared with the other tiles in flight.
 	std::vector<TileResourceCache::PendingImagePtr> pendingImages;
 	/// The decoded source of each used image (indexed like images). Images shared by
@@ -274,13 +276,6 @@ struct TileBuildOptions {
 
 class CesiumGDModelLoader {
 public:
-	/// The shader of the light sprites (TileBuildOptions::lightSprites).
-	static Ref<Shader> create_light_sprite_shader();
-	/// The shader of the lamps whose look depends on the viewer or the time (TileMaterialData::behaves).
-	static Ref<Shader> create_light_lamp_shader();
-	/// Sets the energy, time and extinction of a light material (the lamps' or their sprites') to `state`.
-	static void update_light_material(Material* material, const TileLightState& state);
-
 	/// Worker thread: walks the glTF scene (node hierarchy, EXT_mesh_gpu_instancing,
 	/// RTC center, up axis) and bakes every primitive into tile-local float
 	/// vertices, in double precision. tileTransform is the 3D Tiles tile transform.
@@ -304,101 +299,6 @@ public:
 	/// (cached across tiles like the textures and materials).
 	/// castShadows (optional) gets, per multimesh, how its prototype casts shadows (see TileMaterialData::castShadows and shadowOnly).
 	static std::vector<Ref<MultiMesh>> create_instanced_multimeshes(const TileBuildData& data, const TileMaterialOptions& options, TileResourceCache& cache, std::vector<std::string>& acquiredKeys, std::vector<GeometryInstance3D::ShadowCastingSetting>* castShadows = nullptr);
-
-	static glm::dmat4 apply_rtc_center(const CesiumGltf::Model& gltf, const glm::dmat4x4& rootTransform);
-
-	static glm::dmat4 apply_gltf_up_axis_transform(const CesiumGltf::Model& model, const glm::dmat4x4& rootTransform);	
-
-	static Error parse_gltf(const String& assetPath, CesiumGltfReader::GltfReaderResult* out);
-
-	template<class BT>
-	static inline Vector<BT> get_attribute_from_primitive(const CesiumGltf::MeshPrimitive& primitive, const CesiumGltf::Model& model, const std::string_view& attributeName, std::optional<std::function<void(BT&)>> callback = std::nullopt){
-
-		Vector<BT> resultBuffer;
-		const auto& attributeIterator = primitive.attributes.find(attributeName.data());
-		if (attributeIterator == primitive.attributes.end()) {
-			return Vector<BT>();
-		}
-
-		const CesiumGltf::Accessor& attrAccessor = model.accessors[attributeIterator->second];
-		const CesiumGltf::BufferView& attrBufferView = model.bufferViews[attrAccessor.bufferView];
-		const CesiumGltf::Buffer& attBuffer = model.buffers[attrBufferView.buffer];
-
-		const std::byte* attrbuteData = &attBuffer.cesium.data[attrBufferView.byteOffset + attrAccessor.byteOffset];
-		//If we have a double precision build, we need to account that in, as models will come with single precision attributes
-#ifdef REAL_T_IS_DOUBLE
-		//The destination here will be a vector of floats and then we cast that to the actual type
-		constexpr size_t ATTR_SIZE = sizeof(BT) / 2;
-#else
-
-		constexpr size_t ATTR_SIZE = sizeof(BT);
-#endif
-		const int8_t componentSize = attrAccessor.computeByteSizeOfComponent();
-		const int8_t componentCount = attrAccessor.computeNumberOfComponents();
-
-		ERR_FAIL_COND_V_MSG((componentCount * componentSize) != ATTR_SIZE, resultBuffer, String("Attribute component length does not match template argument length"));
-
-		int64_t stride = attrBufferView.byteStride.value_or(ATTR_SIZE);
-
-		for (size_t i = 0; i < attrAccessor.count; ++i) {
-			const std::byte* data = attrbuteData + i * stride;
-			BT attribute = copy_to_buffer_type<BT>(data, ATTR_SIZE);
-			if (callback) {
-				(*callback)(attribute);
-			}
-			resultBuffer.push_back(attribute);
-		}
-
-		//Correct the attribute too
-		while (primitive.mode == CesiumGltf::MeshPrimitive::Mode::TRIANGLES && resultBuffer.size() % 3 != 0) {
-			resultBuffer.push_back(resultBuffer.get(resultBuffer.size() - 1)); // Duplicate the last normal
-		}
-		return resultBuffer;
-	}
-
-	static Error copy_material_properties(const CesiumGltf::Material& cesiumMaterial, Ref<StandardMaterial3D>& godotMaterial, const CesiumGltf::Model& modelReference);
-
-	static Error apply_surface_to_mesh(const CesiumGltf::MeshPrimitive& meshPrimitive, Ref<ArrayMesh>& meshInstance, const Array& arrays);
-
-private:
-
-	static constexpr Mesh::PrimitiveType cesium_to_godot_primitive_mode(int32_t mode);
-
-	static Vector<Vector3> generate_normals(const Vector<Vector3>& vertices, const Vector<int32_t>& indices);
-
-
-	#if defined(CESIUM_GD_EXT)
-	static Array generate_array_mesh_ext(const Vector<Vector3>& vertices, const Vector<int32_t>& indices, const Vector<Vector3>& normals, const Vector<Vector2>& textureCoords, const Vector<Vector2>& textureCoords2);
-	#endif
-	
-	template<class T>
-	static inline T copy_to_buffer_type(const std::byte* data, size_t attributeSize) {
-#ifndef REAL_T_IS_DOUBLE
-		//We can just copy as usual, real_t is float
-		T attribute;
-		//TODO: Check if we can just reinterpret cast here
-		memcpy(&attribute, data, attributeSize);
-		return attribute;
-#else
-		if constexpr (std::is_same<T, Vector2>::value) {
-			const glm::vec2* tempAttribute = reinterpret_cast<const glm::vec2*>(data);
-			Vector2 attribute = CesiumMathUtils::from_glm_vec2(*tempAttribute);
-			return static_cast<T>(attribute);
-		}
-		else if constexpr (std::is_same<T, Vector3>::value) {
-			//Vec3
-			const glm::vec3* tempAttribute = reinterpret_cast<const glm::vec3*>(data);
-			Vector3 attribute = CesiumMathUtils::from_glm_vec3(*tempAttribute);
-			return static_cast<T>(attribute);
-		}
-#endif
-	}
-
-	static Vector<int32_t> get_index_buffer_from_primitive(const CesiumGltf::MeshPrimitive& primitive, const CesiumGltf::Model& model, Error* error);
-
-	static void set_colors_and_texture(const CesiumGltf::Material& cesiumMaterial, Ref<StandardMaterial3D>& godotMaterial, const CesiumGltf::Model& modelReference);
-
-	static Error generate_normals(Vector<Vector3>* normalBuffer, const Vector<Vector3>& vertexBuffer, const Vector<int32_t>& indexBuffer, bool flip = false);
 };
 
 #endif // !CESIUM_GD_MODEL_LOADER_H

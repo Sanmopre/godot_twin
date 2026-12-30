@@ -4,8 +4,6 @@ extends SceneTree
 ##
 ##   godot --headless --path test_project --script res://tools/build_test_scenes.gd
 
-const DYNAMIC_CAM_SCRIPT := "res://addons/cesium_godot/scripts/camera_controllers/CesiumDynamicCamera.gd"
-
 # Must match tools/make_sample_tileset.py
 const SAMPLE_LAT := 39.7392
 const SAMPLE_LON := -104.9903
@@ -175,14 +173,13 @@ func _build_local_tileset_scene(path: String) -> bool:
 	tileset.create_physics_meshes = true
 	_add(georef, tileset, root)
 
-	var cam := Camera3D.new()
-	cam.name = "CesiumDynamicCam"
-	cam.set_script(load(DYNAMIC_CAM_SCRIPT))
+	var cam := GeoCamera.new()
+	cam.name = "GeoCamera"
+	cam.latitude = SAMPLE_LAT
+	cam.longitude = SAMPLE_LON
+	cam.height = SAMPLE_GROUND_HEIGHT + 60.0
 	_add(root, cam, root)
-	cam.set("globe_node", georef)
-	var tilesets: Array[Cesium3DTileset] = [tileset]
-	cam.set("tilesets", tilesets)
-	cam.set("render_atmosphere", false)
+	cam.georeference = georef
 
 	var packed := PackedScene.new()
 	var err := packed.pack(root)

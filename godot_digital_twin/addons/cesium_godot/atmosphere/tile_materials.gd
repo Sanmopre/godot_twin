@@ -2,28 +2,33 @@ class_name TileMaterials
 extends Node
 ## Adds code to the shaders of the tiles' materials, for the nodes that ask for it (BouncedLight, GroundWeather, PlantWind).
 ##
-## The materials of the tiles stay StandardMaterial3D; only the shader behind them gets a few lines more. There is one
-## of these nodes per tileset (or one for the whole scene), shared by its users: a material has a single shader, so what
-## they add has to go into it together. A user is a node with these methods:
+## The materials of the tiles stay StandardMaterial3D; only the shader behind them is replaced by one of the same look
+## (surface_shader.gd) with a few lines more. There is one of these nodes per tileset (or one for the whole scene), shared by
+## its users: a material has a single shader, so what they add has to go into it together. A user is a node with these methods:
 ##
 ##   patches_materials() -> bool                          false: nothing is added for it now
-##   material_key(m: BaseMaterial3D) -> String            materials with the same own shader and key share the result
-##   patch_material_code(code: String, key: String) -> String   the code with its lines, or "" to leave it as it is
-##   material_patched(m: BaseMaterial3D) -> void          the material's shader has changed (its parameters go here)
+##   material_key(m: BaseMaterial3D) -> String            materials of one kind with the same key share the shader
+##   material_lines(kind, key: String) -> Lines           what it adds (SurfaceShader.Kind, SurfaceShader.Lines), or null
+##   material_patched(m: BaseMaterial3D) -> void          the material has its shader (its parameters go here)
 ##
 ## The code of a user with a lower `order` runs first.
 
+const SurfaceShader := preload("surface_shader.gd")
+
 ## The tileset whose materials are changed; null: those of the whole scene.
 var tileset: Node3D
+## Materials known, and shaders made for them.
 var count := 0
+var shader_count: int:
+	get: return _shaders.size()
 
-# StandardMaterial3D instance id -> {ref: WeakRef, own: Godot's shader, state: _shader_state for it}
+# StandardMaterial3D instance id -> {ref: WeakRef, state: _shader_state when it got its shader, or -1, patched: lines were added}
 var _materials := {}
-var _asked: Array[int] = [] # materials whose shader is on its way (_ask_shader)
-var _shaders := {} # key -> Shader
+var _shaders := {} # [kind, orders and keys of the users] -> Shader, also in the metadata of its materials
 var _users: Array[Node] = []
 var _orders := {}
 var _check := 0
+static var _told := {} # what the shader does not have and has been warned about
 static var _all: Array = [] # WeakRefs of these nodes
 
 
@@ -40,14 +45,19 @@ static func share(user: Node, of: Node3D, order: int) -> TileMaterials:
 		found.tileset = of
 		_all.append(weakref(found))
 		user.get_tree().root.add_child.call_deferred(found)
-	found._users.append(user)
-	found._orders[user.get_instance_id()] = order
-	found._users.sort_custom(func(a, b): return found._orders[a.get_instance_id()] < found._orders[b.get_instance_id()])
-	found.update()
+	found.join(user, order)
 	return found
 
 
-## `user` needs nothing any more; without users the materials are as they were.
+## `user` adds its code from now on.
+func join(user: Node, order: int) -> void:
+	_users.append(user)
+	_orders[user.get_instance_id()] = order
+	_users.sort_custom(func(a, b): return _orders[a.get_instance_id()] < _orders[b.get_instance_id()])
+	update()
+
+
+## `user` needs nothing any more; without users the materials look as they were.
 func leave(user: Node) -> void:
 	_users.erase(user)
 	_orders.erase(user.get_instance_id())
@@ -58,28 +68,20 @@ func leave(user: Node) -> void:
 
 ## To be called when what a user adds has changed (it was switched on or off).
 func update() -> void:
-	if _active():
-		for id in _materials:
-			var m: BaseMaterial3D = _materials[id].ref.get_ref()
-			if m == null:
-				continue
-			if (_materials[id].own as RID).is_valid() and _materials[id].state == _shader_state(m):
-				_patch(m, _materials[id])
-			else:
-				_ask_shader(m, _materials[id])
-	else:
+	if not _active():
 		_restore()
+		return
+	for id in _materials:
+		var m: BaseMaterial3D = _materials[id].ref.get_ref()
+		if m != null:
+			_patch(m, _materials[id])
 
 
 func _ready() -> void:
-	add_to_group(&"_native_shader_source_visualizer") # see _ask_shader
 	process_priority = 125
-	get_tree().node_added.connect(_on_node_added)
+	TileNodes.follow(self, tileset, _add_node)
 	if tileset != null and tileset.has_signal(&"material_copied"):
 		tileset.connect(&"material_copied", add_material)
-	var top: Node = tileset if tileset != null else get_tree().root
-	for n in top.find_children("*", "GeometryInstance3D", true, false):
-		_on_node_added(n)
 
 
 func _exit_tree() -> void:
@@ -96,12 +98,8 @@ func _active() -> bool:
 	return _users.any(func(u): return is_instance_valid(u) and u.patches_materials())
 
 
-func _on_node_added(node: Node) -> void:
-	if not (node is MeshInstance3D or node is MultiMeshInstance3D):
-		return
-	if tileset != null and not TileBuildings.is_part_of(tileset, node):
-		return
-	_add_materials.call_deferred(node)
+func _add_node(node: GeometryInstance3D) -> void:
+	_add_materials.call_deferred(node) # (after whoever gives it other materials)
 
 
 func _add_materials(node: GeometryInstance3D) -> void:
@@ -128,15 +126,15 @@ func add_material(material: Material) -> void:
 	if m == null or _materials.has(m.get_instance_id()) \
 			or (m.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED and not m.has_meta(&"plant")):
 		return
-	var entry := {"ref": weakref(m), "own": RID(), "state": -1}
+	var entry := {"ref": weakref(m), "state": -1, "patched": false}
 	_materials[m.get_instance_id()] = entry
 	if _active():
-		_ask_shader(m, entry)
+		_patch(m, entry)
 
 
 ## Whether `material` has the users' code now.
 func is_patched(material: Material) -> bool:
-	return _active() and (_materials.get(material.get_instance_id(), {}).get("own", RID()) as RID).is_valid()
+	return _materials.get(material.get_instance_id(), {}).get("patched", false)
 
 
 ## What decides the shader of a tile's StandardMaterial3D and may change while it is in use.
@@ -144,46 +142,61 @@ static func _shader_state(m: BaseMaterial3D) -> int:
 	return int(m.emission_enabled) | m.transparency << 1 | m.distance_fade_mode << 4 | m.shading_mode << 7
 
 
-## The shader that Godot made for a StandardMaterial3D is not in the API. inspect_native_shader_code() hands it to the
-## nodes of a group (in the editor, the window that shows it), at the end of the frame, in the order of the calls.
-func _ask_shader(m: BaseMaterial3D, entry: Dictionary) -> void:
-	entry.state = _shader_state(m)
-	_asked.append(m.get_instance_id())
-	m.inspect_native_shader_code()
-
-
-func _inspect_shader(own: RID) -> void:
-	if _asked.is_empty():
-		return
-	var entry: Dictionary = _materials.get(_asked.pop_front(), {})
-	var m: BaseMaterial3D = entry.ref.get_ref() if not entry.is_empty() else null
-	if m == null or not own.is_valid() or not _active():
-		return
-	entry.own = own
-	_patch(m, entry)
-
-
 func _patch(m: BaseMaterial3D, entry: Dictionary) -> void:
+	entry.state = _shader_state(m)
+	entry.patched = false
+	var missing := SurfaceShader.missing(m)
+	if missing != "":
+		if not _told.has(missing):
+			_told[missing] = true
+			push_warning("TileMaterials: materials with %s keep Godot's shader, without bounced light, weather and wind" % missing)
+		return
 	var active := _users.filter(func(u): return is_instance_valid(u) and u.patches_materials())
-	var own := RenderingServer.shader_get_code(entry.own)
+	var kind := SurfaceShader.Kind.new(m)
 	var keys := active.map(func(u): return u.material_key(m))
-	var key := "%s|%s|%s" % [active.map(func(u): return _orders[u.get_instance_id()]), keys, own]
+	var shader := _shader(kind, active, keys)
+	if shader == null:
+		_give_back(m)
+		return
+	_set_shader(m, shader)
+	entry.patched = true
+	for u in active:
+		u.material_patched(m)
+
+
+## The shader for a kind of material with the lines of `users`; null when they add none.
+func _shader(kind: SurfaceShader.Kind, users: Array, keys: Array) -> Shader:
+	var key := [kind.key(), users.map(func(u): return _orders[u.get_instance_id()]), keys]
 	if not _shaders.has(key):
-		var code := own
-		for i in active.size():
-			var more: String = active[i].patch_material_code(code, keys[i])
-			if more != "":
-				code = more
-		var made: Shader = null
-		if code != own:
-			made = Shader.new()
-			made.code = code
-		_shaders[key] = made
-	var shader: Shader = _shaders[key]
-	RenderingServer.material_set_shader(m.get_rid(), shader.get_rid() if shader != null else entry.own)
-	if shader != null:
-		for u in active:
-			u.material_patched(m)
+		var added: Array[SurfaceShader.Lines] = []
+		for i in users.size():
+			var lines: SurfaceShader.Lines = users[i].material_lines(kind, keys[i])
+			if lines != null:
+				added.append(lines)
+		_shaders[key] = _make(kind, added) if not added.is_empty() else null
+	return _shaders[key]
+
+
+static func _make(kind: SurfaceShader.Kind, added: Array[SurfaceShader.Lines]) -> Shader:
+	var shader := Shader.new()
+	shader.code = SurfaceShader.code(kind, added)
+	return shader
+
+
+static func _set_shader(m: BaseMaterial3D, shader: Shader) -> void:
+	# get_rid() makes Godot's own shader where a property has changed, or it would come later and replace this one
+	RenderingServer.material_set_shader(m.get_rid(), shader.get_rid())
+	m.set_meta(&"tile_shader", shader) # lives as long as the material
+
+
+## A material with added lines gets the shader without any (Godot's own cannot be asked for).
+func _give_back(m: BaseMaterial3D) -> void:
+	if m.has_meta(&"tile_shader"):
+		var kind := SurfaceShader.Kind.new(m)
+		var key := [kind.key()]
+		if not _shaders.has(key):
+			_shaders[key] = _make(kind, [])
+		_set_shader(m, _shaders[key])
 
 
 ## Materials that got another shader since (a lamp that starts to glow) are given the users' code again.
@@ -196,31 +209,14 @@ func _check_materials() -> void:
 		if m == null:
 			_materials.erase(id)
 		elif active and entry.state != _shader_state(m):
-			_ask_shader(m, entry)
+			_patch(m, entry)
 
 
 func _restore() -> void:
 	for id in _materials:
 		var entry: Dictionary = _materials[id]
 		var m: BaseMaterial3D = entry.ref.get_ref()
-		if m != null and entry.state == _shader_state(m) and (entry.own as RID).is_valid():
-			RenderingServer.material_set_shader(m.get_rid(), entry.own)
-		entry.own = RID()
+		if m != null and entry.patched:
+			_give_back(m)
+		entry.patched = false
 		entry.state = -1
-
-
-## Inserts `head` before the fragment() of a lit spatial shader and `tail` at its end; "" if it cannot be done.
-static func insert(code: String, head: String, tail: String) -> String:
-	var start := code.find("void fragment()")
-	if start < 0 or code.contains("unshaded"):
-		return ""
-	var depth := 0
-	for i in range(code.find("{", start), code.length()):
-		var c := code.unicode_at(i)
-		if c == 123: # {
-			depth += 1
-		elif c == 125: # }
-			depth -= 1
-			if depth == 0:
-				return code.substr(0, start) + head + code.substr(start, i - start) + tail + code.substr(i)
-	return ""

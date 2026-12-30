@@ -2,6 +2,8 @@ extends RefCounted
 ## Shaders of GroundWeather: the map of what is under the open sky, and the code that makes the materials of the scene
 ## wet and white.
 
+const SurfaceShader := preload("surface_shader.gd")
+
 ## Side of the map: pixels and metres (25 cm a pixel).
 const MAP_SIZE := 1024
 const MAP_METRES := 256.0
@@ -275,20 +277,16 @@ const _TAIL := """
 """
 
 
-## The code of a lit spatial shader with the weather added; "" if it cannot be added.
+## The lines for a kind of lit material.
 ## picture: a blended picture on another surface (a stain, graffiti): snow hides it, and a puddle.
-static func with_weather(code: String, picture: bool) -> String:
-	if code.contains("ground_weather") or code.contains("unshaded"):
-		return ""
-	var bumped := code.contains("NORMAL_MAP =")
-	var sieved := code.contains("ALPHA_SCISSOR_THRESHOLD")
-	var tail := _TAIL.replace("FLATTEN_POOL", "NORMAL_MAP_DEPTH *= 1.0 - gw_pool;" if bumped else "") \
-			.replace("FLATTEN_SNOW", "NORMAL_MAP_DEPTH *= 1.0 - gw_white * 0.85;" if bumped else "") \
-			.replace("BACKLIGHT_SNOW", "BACKLIGHT *= 1.0 - gw_white;" if code.contains("BACKLIGHT =") else "") \
+static func lines(k: SurfaceShader.Kind, picture: bool) -> SurfaceShader.Lines:
+	return SurfaceShader.Lines.new(HEAD + _FRAGMENT_HEAD, "",
+			_TAIL.replace("FLATTEN_POOL", "NORMAL_MAP_DEPTH *= 1.0 - gw_pool;" if k.normal_map else "") \
+			.replace("FLATTEN_SNOW", "NORMAL_MAP_DEPTH *= 1.0 - gw_white * 0.85;" if k.normal_map else "") \
+			.replace("BACKLIGHT_SNOW", "BACKLIGHT *= 1.0 - gw_white;" if k.backlight else "") \
 			.replace("FILM_ALPHA", "ALPHA *= (1.0 - gw_white) * (1.0 - 0.7 * gw_pool);" if picture else "") \
 			.replace("SIEVE", """// Leaves let part of the rain and the snow through: the map sees them with holes
 	if ((CAMERA_VISIBLE_LAYERS & 67108864u) != 0u && ground_weather_kind.w > 0.0) {
 		vec3 gw_s = (ground_weather_earth * INV_VIEW_MATRIX * vec4(VERTEX, 1.0)).xyz;
 		ALPHA *= step(ground_weather_kind.w, gw_hash(floor(gw_s.xy * 3.0) + floor(gw_s.z * 3.0) * 31.0).x);
-	}""" if sieved else "")
-	return TileMaterials.insert(code, HEAD + _FRAGMENT_HEAD, tail)
+	}""" if k.has_holes() else ""))

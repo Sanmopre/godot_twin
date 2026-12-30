@@ -33,6 +33,10 @@ std::shared_ptr<const TileRayData> TileRayData::build(const std::vector<TileSurf
 		const int32_t k = drawn++;
 		data->m_surfaceUv.push_back(surface.rayUv);
 		data->m_materials.push_back(surface.surfaceMaterial);
+		ClassMap& map = data->m_classes.emplace_back();
+		if (surface.classImage.is_valid()) {
+			map = { surface.classImage->get_data(), surface.classImage->get_width(), surface.classImage->get_height() };
+		}
 		if (surface.primitiveType != Mesh::PRIMITIVE_TRIANGLES || surface.shadowOnly) {
 			continue;
 		}
@@ -216,7 +220,20 @@ bool TileRayData::intersect(const Vector3& origin, const Vector3& direction, flo
 			}
 		}
 	}
+	if (found && hit.hasUv) {
+		hit.landcover = this->class_at(hit.surface, hit.uv);
+	}
 	return found;
+}
+
+int32_t TileRayData::class_at(int32_t surface, const Vector2& uv) const {
+	const ClassMap& map = m_classes[surface];
+	if (map.classes.is_empty()) {
+		return -1;
+	}
+	const int32_t x = std::clamp(static_cast<int32_t>(uv.x * map.width), 0, map.width - 1);
+	const int32_t y = std::clamp(static_cast<int32_t>(uv.y * map.height), 0, map.height - 1);
+	return map.classes[static_cast<int64_t>(y) * map.width + x];
 }
 
 const std::string& TileRayData::get_surface_material(int32_t surface) const {

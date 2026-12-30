@@ -21,7 +21,7 @@ It loads a local tileset; web addresses work too (the extension has no Cesium io
 
 | Path | What |
 |---|---|
-| `scenes/local_tileset.tscn` | `CesiumGeoreference` + `Cesium3DTileset` loading `res://tilesets/sample_city/tileset.json` + `CesiumDynamicCamera` |
+| `scenes/local_tileset.tscn` | `CesiumGeoreference` + `Cesium3DTileset` loading `res://tilesets/sample_city/tileset.json` + `GeoCamera` |
 | `scenes/cdb_tileset.tscn` | **Main scene.** A big georeferenced local tileset (default `C:/Cesium/output/output/tileset.json`, a CDB export of Iberia) with the `GeoFlyCamera`. Regenerate with another path: `godot --headless --path . --script res://tools/build_test_scenes.gd -- --cdb-url=D:/data/tileset.json` |
 | `scripts/geo_fly_camera.gd` | Free-fly camera for georeferenced tilesets: the camera stays at the engine origin and moves the georeference, so precision holds anywhere on the globe |
 | `tilesets/sample_city/` | A 3D Tiles 1.1 tileset with one glTF tile: a 1.2 km ground plate and a ring of coloured towers near Denver (39.7392, -104.9903). It uses an East-North-Up root `transform`, the way most exported tilesets do. |
@@ -30,9 +30,7 @@ It loads a local tileset; web addresses work too (the extension has no Cesium io
 | `tests/smoke_local_tileset.gd` | Headless smoke test |
 | `tests/test_web_tileset.gd` | Headless test of web tilesets and their disk cache, with a server of its own |
 
-Camera controls (`CesiumDynamicCamera`): **WASD** move, **Q/E** down/up, **right mouse** look, **+/-** speed.
-
-Camera controls (`GeoFlyCamera`): **right mouse** + move to look, **WASD** move, **Q/E** down/up, **Shift** faster, **mouse wheel** speed. Speed scales with height.
+Camera controls (`GeoCamera`, `GeoFlyCamera`): **right mouse** + move to look, **WASD** move, **Q/E** down/up, **Shift** faster, **mouse wheel** speed. Speed scales with height.
 Command-line options (after `--`): `--lat= --lon= --height= --heading= --pitch=` set the start view, `--fly=<m/s>` flies forward, and `--screenshot=user://shot.png --screenshot-after=<s>` saves a frame and quits. Example:
 
 ```

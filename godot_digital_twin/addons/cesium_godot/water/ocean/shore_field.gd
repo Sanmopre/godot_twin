@@ -8,7 +8,7 @@ extends Node
 ## lowered sea floor (the fetcher's SEA_FLOOR_M (fetch_core), ~5 m under the water) = a cut; land, or a river or lake over land
 ## = coast. Where nothing is loaded (land out of view, a neighbouring sea tile not loaded yet) the edge is
 ## undecided and probed again every `retry_interval`, within the frame budget.
-## A coast edge is a beach when the terrain's land-cover map (material meta "landcover_class_texture") says one of
+## A coast edge is a beach when the terrain's land-cover map (landcover_class of Cesium3DTileset.raycast) says one of
 ## `beach_classes` (sand) just inside it; quays, moles, rocks and piers over sand are not. Only
 ## coast edges are drawn (black lines on white) into a SubViewport covering `extent` metres around the camera, over
 ## the sea tiles' own triangles (magenta: green 0 = sea), and a jump-flood compute pass turns them into the signed
@@ -100,22 +100,7 @@ var _sets: Array[RID] = []
 var _mask_rd := RID()
 var _distance_texture: Texture2DRD
 var _surf_texture: Texture2DRD
-var _class_maps := {}  # terrain tile instance id -> _ClassMap (null: it has none)
-
-
-## The land-cover classes of a terrain tile on the CPU, and where a point of the tile lies in their map.
-class _ClassMap:
-	var image: Image
-	var u: Vector4  # u = dot(u, (point in the tile's space, 1)), so v
-	var v: Vector4
-
-	func at(p: Vector3) -> int:
-		return at_uv(Vector2(u.dot(Vector4(p.x, p.y, p.z, 1.0)), v.dot(Vector4(p.x, p.y, p.z, 1.0))))
-
-	func at_uv(uv: Vector2) -> int:
-		var x := clampi(int(uv.x * image.get_width()), 0, image.get_width() - 1)
-		var y := clampi(int(uv.y * image.get_height()), 0, image.get_height() - 1)
-		return roundi(image.get_pixel(x, y).r * 255.0)
+var _read_back := {}  # texture -> its content on the processor, until the next field (for tests and tools)
 
 
 ## The coastline of one sea tile, in the east/north frame at `origin` (ECEF, the georeference origin when the tile
@@ -266,7 +251,7 @@ func surf_at_ecef(ecef: PackedFloat64Array) -> Vector2:
 	var px := _pixel_at_ecef(ecef)
 	if px.x < 0:
 		return Vector2(NAN, NAN)
-	var data := _rd.texture_get_data(_surf, 0)
+	var data := _content(_surf)
 	var at := (px.y * size + px.x) * 4
 	return Vector2(data.decode_half(at), data.decode_half(at + 2))
 
@@ -275,8 +260,14 @@ func _field_at_ecef(ecef: PackedFloat64Array, channel: int) -> float:
 	var px := _pixel_at_ecef(ecef)
 	if px.x < 0:
 		return NAN
-	var data := _rd.texture_get_data(_distance, 0)
+	var data := _content(_distance)
 	return data.decode_float(((px.y * size + px.x) * 2 + channel) * 4)
+
+
+func _content(texture: RID) -> PackedByteArray:
+	if not _read_back.has(texture):
+		_read_back[texture] = _rd.texture_get_data(texture, 0)
+	return _read_back[texture]
 
 
 ## The field's pixel at an ECEF point; (-1, -1) outside it.
@@ -296,6 +287,7 @@ func _process(_delta: float) -> void:
 	if _pending_flood:
 		_pending_flood = false
 		_flood()
+		_read_back.clear()
 		_ready_field = true
 		material.set_shader_parameter(&"shore_enabled", true)
 	_update_tiles()
@@ -602,73 +594,10 @@ func _is_beach(edge: Vector3, probe: Vector3, up_e: Vector3) -> bool:
 			if _is_water_tile(tile):
 				exclude.append(tile)
 				continue
-			var map := _class_map(tile)
-			if map:
-				var c: int = map.at_uv(hit.uv) if hit.has("uv") else map.at(tile.global_transform.affine_inverse() * (hit.position as Vector3))
-				if beach_classes.has(c):
-					sand += 1
+			if beach_classes.has(hit.get("landcover_class", -1)):
+				sand += 1
 			break
 	return sand >= 2
-
-
-## The land-cover map of a terrain tile, read once (null: the tile has none).
-func _class_map(tile: MeshInstance3D) -> _ClassMap:
-	var id := tile.get_instance_id()
-	if _class_maps.has(id):
-		return _class_maps[id]
-	var map: _ClassMap = null
-	for s in (tile.mesh.get_surface_count() if tile.mesh else 0):
-		var m := tile.mesh.surface_get_material(s)
-		if m == null or not m.has_meta(&"landcover_class_texture"):
-			continue
-		var arrays := tile.mesh.surface_get_arrays(s)
-		if arrays[Mesh.ARRAY_TEX_UV] == null:
-			continue
-		var image := (m.get_meta(&"landcover_class_texture") as Texture2D).get_image()
-		if image == null:
-			continue
-		if image.is_compressed():
-			image.decompress()
-		map = _ClassMap.new()
-		map.image = image
-		var fit := _fit_uv(arrays[Mesh.ARRAY_VERTEX], arrays[Mesh.ARRAY_TEX_UV])
-		map.u = fit[0]
-		map.v = fit[1]
-		break
-	_class_maps[id] = map
-	tile.tree_exiting.connect(_forget_class_map.bind(id), CONNECT_ONE_SHOT)
-	return map
-
-
-func _forget_class_map(id: int) -> void:
-	_class_maps.erase(id)
-
-
-## The affine maps from a terrain tile's vertices to u and to v (least squares; the texture lies flat over the tile).
-static func _fit_uv(vertices: PackedVector3Array, uvs: PackedVector2Array) -> Array[Vector4]:
-	var mean := Vector3.ZERO
-	var mean_uv := Vector2.ZERO
-	for i in vertices.size():
-		mean += vertices[i] / vertices.size()
-		mean_uv += uvs[i] / uvs.size()
-	var ata := Basis(Vector3.ZERO, Vector3.ZERO, Vector3.ZERO)
-	var bu := Vector3.ZERO
-	var bv := Vector3.ZERO
-	for i in vertices.size():
-		var d := vertices[i] - mean
-		ata.x += d * d.x
-		ata.y += d * d.y
-		ata.z += d * d.z
-		bu += d * (uvs[i].x - mean_uv.x)
-		bv += d * (uvs[i].y - mean_uv.y)
-	var e := (ata.x.x + ata.y.y + ata.z.z) * 1e-5 + 1e-9  # a level tile says nothing about the vertical
-	ata.x.x += e
-	ata.y.y += e
-	ata.z.z += e
-	var inv := ata.inverse()
-	var u := inv * bu
-	var v := inv * bv
-	return [Vector4(u.x, u.y, u.z, mean_uv.x - u.dot(mean)), Vector4(v.x, v.y, v.z, mean_uv.y - v.dot(mean))]
 
 
 func _is_water_tile(tile: MeshInstance3D) -> bool:

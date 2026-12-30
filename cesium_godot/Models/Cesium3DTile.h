@@ -36,10 +36,7 @@ public:
 	
 	void _ready() override;
 	
-	void generate_tile_collision();
-	/// As generate_tile_collision, from triangles already in collision winding (see TileBuildData::collisionFaces).
-	void generate_tile_collision_from_faces(const PackedVector3Array& faces);
-	/// Adds one concave shape with these triangles (collision winding) to the tile's static body, creating it.
+	/// Adds one concave shape with these triangles (TileBuildData::collisionFaces) to the tile's static body, creating it.
 	void add_collision_faces(const PackedVector3Array& faces);
 	
 	void add_metadata(const CesiumGltf::Model* model, const CesiumGltf::ExtensionModelExtStructuralMetadata* metadata);
@@ -50,13 +47,17 @@ public:
 
 	const Dictionary& get_structural_metadata() const;
 
-	/// The tile's collision shape (from generate_tile_collision), or nullptr.
+	/// The tile's collision shape (from add_collision_faces), or nullptr.
 	CollisionShape3D* get_collision_shape() const;
 
 	/// The MultiMeshInstance3D nodes drawing the tile's instanced content
 	/// (EXT_mesh_gpu_instancing), e.g. to restyle trees: material_override on the
 	/// tile itself does not reach them.
 	TypedArray<MultiMeshInstance3D> get_instanced_batches() const;
+
+	/// Every node that draws a part of the tile: itself (unless all its content is instanced), further meshes, and the
+	/// instanced batches.
+	TypedArray<GeometryInstance3D> get_drawn_nodes() const;
 
 	static constexpr const char* INSTANCED_BATCHES_NODE_NAME = "InstancedBatches";
 
@@ -82,13 +83,7 @@ private:
 	std::shared_ptr<const TileFeatures> m_features;
 	std::shared_ptr<const HiddenFeatures> m_hidden;
 
-	Ref<ConcavePolygonShape3D> create_trimesh_shape_inverse_winding();	
-
-	Node* create_collision_node_custom_trimesh();
-
 	TileMetadata m_metadata;
-	
-	glm::dvec3 m_originalPosition;
 
 protected:
 

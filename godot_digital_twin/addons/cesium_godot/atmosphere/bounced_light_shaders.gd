@@ -2,6 +2,8 @@ extends RefCounted
 ## Shaders of BouncedLight: the compute passes that turn captures of the surroundings into light probes, and the code
 ## that is added to the materials of the scene to use them.
 
+const SurfaceShader := preload("surface_shader.gd")
+
 ## Voxels of each volume and probes (one every PROBE_STEP voxels). There are two volumes: near and far.
 const VOXELS := Vector3i(192, 96, 192)
 const PROBE_STEP := 2
@@ -565,16 +567,13 @@ const MATERIAL_TAIL := """
 """
 
 
-## The code of a lit spatial shader with bounced light added; "" if it cannot be added.
-static func with_bounced_light(code: String, glass: bool) -> String:
-	if code.contains("bounced_light_probes") or code.contains("IRRADIANCE") or code.contains("unshaded"):
-		return ""
+## The lines for a kind of lit material.
+static func lines(k: SurfaceShader.Kind, glass: bool) -> SurfaceShader.Lines:
 	var bumped := ""
-	if code.contains("NORMAL_MAP ="):
+	if k.normal_map:
 		bumped = """vec3 bl_map = vec3(NORMAL_MAP.xy * 2.0 - 1.0, 0.0);
 		bl_map.xy *= NORMAL_MAP_DEPTH;
 		bl_map.z = sqrt(max(0.0, 1.0 - dot(bl_map.xy, bl_map.xy)));
 		bl_n = normalize(TANGENT * bl_map.x + BINORMAL * bl_map.y + NORMAL * bl_map.z);"""
-	var tail := MATERIAL_TAIL.replace("BUMPED_NORMAL", bumped) \
-			.replace("SMOOTH_GLASS", "SPECULAR = max(SPECULAR, 0.9);" if glass else "")
-	return TileMaterials.insert(code, MATERIAL_HEAD, tail)
+	return SurfaceShader.Lines.new(MATERIAL_HEAD, "", MATERIAL_TAIL.replace("BUMPED_NORMAL", bumped) \
+			.replace("SMOOTH_GLASS", "SPECULAR = max(SPECULAR, 0.9);" if glass else ""))

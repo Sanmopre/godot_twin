@@ -33,12 +33,18 @@ func _run() -> void:
 
 
 func _test_code() -> void:
-	var code := "shader_type spatial;\nvoid fragment() {\n\tif (true) { ALBEDO = vec3(1.0); }\n}\nvoid light() {\n}\n"
-	var out := Shaders.with_bounced_light(code, true)
-	_check(out.contains("IRRADIANCE =") and out.find("IRRADIANCE =") < out.find("void light()"), "code goes into fragment()")
-	_check(out.contains("SPECULAR = max") and not Shaders.with_bounced_light(code, false).contains("SPECULAR = max"), "glass reflects more")
-	_check(Shaders.with_bounced_light(out, false) == "", "code is added once")
-	_check(Shaders.with_bounced_light("shader_type spatial;\nrender_mode unshaded;\nvoid fragment() {\n}\n", false) == "", "unshaded is left alone")
+	var plain := Shaders.SurfaceShader.Kind.new(StandardMaterial3D.new())
+	var bumped := StandardMaterial3D.new()
+	bumped.normal_enabled = true
+	_check(Shaders.lines(plain, true).fragment.contains("SPECULAR = max") and not Shaders.lines(plain, false).fragment.contains("SPECULAR = max"),
+			"glass reflects more")
+	_check(not Shaders.lines(plain, false).fragment.contains("NORMAL_MAP") and Shaders.lines(Shaders.SurfaceShader.Kind.new(bumped), false).fragment.contains("NORMAL_MAP"),
+			"the light follows the bumps of a material that has them")
+	var light := BouncedLight.new()
+	var unlit := StandardMaterial3D.new()
+	unlit.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_check(light.material_lines(Shaders.SurfaceShader.Kind.new(unlit), "") == null, "unshaded is left alone")
+	light.free()
 
 
 func _test_street() -> void:

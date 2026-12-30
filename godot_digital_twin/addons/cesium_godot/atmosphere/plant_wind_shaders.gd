@@ -1,6 +1,8 @@
 extends RefCounted
 ## Shader code of PlantWind: how the wind bends a plant.
 
+const SurfaceShader := preload("surface_shader.gd")
+
 ## Side of the cube after which the noise's coordinates start again (m); every size it is used in divides this.
 const WRAP := 1024.0
 ## Swings a second that everything is made of: a tall tree, a small one and the boughs, twigs and stalks, leaves.
@@ -98,19 +100,5 @@ const LINES := """
 """
 
 
-## The code of a spatial shader with the wind at the end of its vertex(); "" if it cannot be added.
-static func with_wind(code: String, leaves: bool) -> String:
-	var start := code.find("void vertex()")
-	if start < 0 or code.contains("plant_wind"):
-		return ""
-	var depth := 0
-	for i in range(code.find("{", start), code.length()):
-		var c := code.unicode_at(i)
-		if c == 123: # {
-			depth += 1
-		elif c == 125: # }
-			depth -= 1
-			if depth == 0:
-				return code.substr(0, start) + HEAD + code.substr(start, i - start) \
-						+ LINES.replace("LEAF", "1.0" if leaves else "0.0") + code.substr(i)
-	return ""
+static func lines(leaves: bool) -> SurfaceShader.Lines:
+	return SurfaceShader.Lines.new(HEAD, LINES.replace("LEAF", "1.0" if leaves else "0.0"))

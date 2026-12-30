@@ -21,6 +21,7 @@ extends Node
 ## Needs Forward+. Without a RenderingDevice (headless, Compatibility) the node does nothing.
 
 const Shaders := preload("bounced_light_shaders.gd")
+const SurfaceShader := preload("surface_shader.gd")
 const Capture := preload("bounced_light_capture.gd")
 
 ## Cameras in this group help to choose tiles (GeoViews): the surroundings must be there also behind the camera.
@@ -191,8 +192,8 @@ func material_key(m: BaseMaterial3D) -> String:
 	return "glass" if _is_glass(m) else ""
 
 
-func patch_material_code(code: String, key: String) -> String:
-	return Shaders.with_bounced_light(code, key == "glass")
+func material_lines(kind: SurfaceShader.Kind, key: String) -> SurfaceShader.Lines:
+	return Shaders.lines(kind, key == "glass") if kind.is_lit() else null
 
 
 func material_patched(_m: BaseMaterial3D) -> void:
