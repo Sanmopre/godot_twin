@@ -33,6 +33,7 @@ using namespace godot;
 #include <CesiumGltfReader/GltfReader.h>
 #include "Utils/CesiumGDTextureLoader.h"
 #include "Utils/TileDetail.h"
+#include "Utils/TilePlants.h"
 #include "Utils/TileResourceCache.h"
 #include "CesiumGeospatial/Ellipsoid.h"
 #include "CesiumGltf/ExtensionCesiumRTC.h"
@@ -477,6 +478,7 @@ TileMaterialData extract_material(const Model& model, const CesiumGltf::Material
 	}
 	result.alphaCutoff = static_cast<float>(material.alphaCutoff);
 	result.doubleSided = material.doubleSided;
+	result.plant = TilePlants::kind_of(material.name);
 	auto waterIt = material.extras.find("water");
 	result.water = waterIt != material.extras.end() && waterIt->second.isBool() && waterIt->second.getBool();
 	auto rayOnlyIt = material.extras.find("ray_only");
@@ -1159,7 +1161,7 @@ void add_detail(PrototypeData& prototype, std::vector<TileMaterialData>& materia
 		key += "|" + std::to_string(surface.indices.size());
 		if (surface.materialIndex >= 0) {
 			const TileMaterialData& m = materials[surface.materialIndex];
-			key += "a" + std::to_string(m.alphaMode) + (m.castShadows ? "c" : "") + (m.shadowOnly ? "o" : "") + (m.doubleSided || m.behaves() ? "d" : "") + (m.light ? "l" : "");
+			key += "a" + std::to_string(m.alphaMode) + (m.castShadows ? "c" : "") + (m.shadowOnly ? "o" : "") + (m.doubleSided || m.behaves() ? "d" : "") + (m.light ? "l" : "") + (surface.feet.is_empty() ? "" : "p");
 		}
 	}
 	const std::shared_ptr<const TileDetail> detail = options.detailCache != nullptr ? options.detailCache->get(key, make) : std::make_shared<const TileDetail>(make());
@@ -1442,6 +1444,10 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 		}
 	}
 	add_missing_tangents(data->materials, data->surfaces);
+	if (glm::length(data->anchorEcef) > 1.0e5) {
+		const glm::dvec3 up = CesiumGeospatial::Ellipsoid::WGS84.geodeticSurfaceNormal(data->anchorEcef);
+		TilePlants::mark_merged(data->surfaces, data->materials, Vector3(up.x, up.y, up.z));
+	}
 
 	add_lamp_ups(data->materials, data->anchorEcef, data->surfaces);
 	if (options.lightSprites) {
@@ -1505,6 +1511,7 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 			bake_primitive(model, primitive, glm::dmat4(1.0), prototype.surfaces, indices, FeatureTables());
 		}
 		add_missing_tangents(data->materials, prototype.surfaces);
+		TilePlants::mark_prototype(prototype.surfaces, data->materials);
 		if (prototype.surfaces.empty()) {
 			prototypeOf[n.mesh] = -1;
 			continue;
@@ -1776,7 +1783,7 @@ public:
 	SharedResources(const TileBuildData& data, const TileMaterialOptions& options, TileResourceCache& cache, std::vector<std::string>& keys) :
 			m_data(data), m_options(options), m_cache(cache), m_keys(keys), m_textures(data.images.size()), m_texturesDone(data.images.size(), false) {}
 
-	Ref<Material> material(int32_t materialIndex, bool hasColors, bool hasNormals, bool hasTangents, Mesh::PrimitiveType primitiveType) {
+	Ref<Material> material(int32_t materialIndex, bool hasColors, bool hasNormals, bool hasTangents, Mesh::PrimitiveType primitiveType, bool plant) {
 		TileMaterialData materialData = materialIndex >= 0 && materialIndex < static_cast<int32_t>(m_data.materials.size())
 				? m_data.materials[materialIndex]
 				: TileMaterialData();
@@ -1801,7 +1808,8 @@ public:
 		texture(materialData.emissiveImage);
 		texture(materialData.classImage);
 
-		const std::string key = material_key(materialData, hasColors, normalMap, forceUnshaded);
+		plant = plant && materialData.plant != TileMaterialData::PLANT_NONE;
+		const std::string key = material_key(materialData, hasColors, normalMap, forceUnshaded) + (plant ? "|plant" + std::to_string(materialData.plant) : "");
 		Ref<StandardMaterial3D> material = m_cache.acquire(key);
 		if (material.is_null()) {
 			material = create_material(materialData, hasColors, normalMap, m_textures);
@@ -1811,6 +1819,9 @@ public:
 			// What the surface is made of, for sensor simulations (not used for drawing)
 			if (!materialData.surfaceMaterial.empty()) {
 				material->set_meta("surface_material", String::utf8(materialData.surfaceMaterial.c_str()));
+			}
+			if (plant) {
+				material->set_meta("plant", static_cast<int32_t>(materialData.plant));
 			}
 			if (materialData.classImage >= 0 && materialData.classImage < static_cast<int32_t>(m_textures.size()) &&
 					m_textures[materialData.classImage].is_valid()) {
@@ -1979,6 +1990,9 @@ Array surface_arrays(const TileSurfaceData& surface) {
 	if (!surface.ups.is_empty()) {
 		arrays[Mesh::ARRAY_CUSTOM0] = surface.ups;
 	}
+	if (!surface.feet.is_empty()) {
+		arrays[Mesh::ARRAY_CUSTOM1] = surface.feet;
+	}
 	return arrays;
 }
 
@@ -1993,7 +2007,11 @@ Dictionary surface_levels(const TileSurfaceData& surface) {
 
 /// The format flags surface_arrays needs.
 BitField<Mesh::ArrayFormat> surface_format(const TileSurfaceData& surface) {
-	return surface.ups.is_empty() ? 0 : Mesh::ARRAY_CUSTOM_RGB_FLOAT << Mesh::ARRAY_FORMAT_CUSTOM0_SHIFT;
+	int64_t format = surface.ups.is_empty() ? 0 : static_cast<int64_t>(Mesh::ARRAY_CUSTOM_RGB_FLOAT) << Mesh::ARRAY_FORMAT_CUSTOM0_SHIFT;
+	if (!surface.feet.is_empty()) {
+		format |= static_cast<int64_t>(Mesh::ARRAY_CUSTOM_RGBA_HALF) << Mesh::ARRAY_FORMAT_CUSTOM1_SHIFT;
+	}
+	return format;
 }
 
 } // namespace
@@ -2043,7 +2061,7 @@ std::vector<Ref<ArrayMesh>> CesiumGDModelLoader::create_tile_meshes(const TileBu
 		// (ups: the sprites, and the lamps that behave)
 		mesh->surface_set_material(mesh->get_surface_count() - 1, !surface.ups.is_empty()
 						? shared.light_shader_material(surface.materialIndex, surface.lightSprites)
-						: shared.material(surface.materialIndex, surface.hasColors, surface.hasNormals, surface.hasTangents, surface.primitiveType));
+						: shared.material(surface.materialIndex, surface.hasColors, surface.hasNormals, surface.hasTangents, surface.primitiveType, !surface.feet.is_empty()));
 	}
 	return meshes;
 }
@@ -2093,7 +2111,7 @@ std::vector<Ref<MultiMesh>> CesiumGDModelLoader::create_instanced_multimeshes(co
 				const int32_t mi = surface.materialIndex;
 				casts = casts || (!prototype.shadowShapes && (mi < 0 || mi >= static_cast<int32_t>(data.materials.size()) || data.materials[mi].castShadows));
 				only = only && (surface.shadowOnly || (mi >= 0 && mi < static_cast<int32_t>(data.materials.size()) && data.materials[mi].shadowOnly));
-				Ref<Material> material = shared.material(surface.materialIndex, surface.hasColors, surface.hasNormals, surface.hasTangents, surface.primitiveType);
+				Ref<Material> material = shared.material(surface.materialIndex, surface.hasColors, surface.hasNormals, surface.hasTangents, surface.primitiveType, !surface.feet.is_empty());
 				materials.push_back(material);
 				key += "|" + hex(static_cast<uint64_t>(material->get_instance_id()));
 			}
@@ -2102,7 +2120,7 @@ std::vector<Ref<MultiMesh>> CesiumGDModelLoader::create_instanced_multimeshes(co
 				mesh.instantiate();
 				size_t m = 0;
 				for (const TileSurfaceData* surface : group) {
-					mesh->add_surface_from_arrays(surface->primitiveType, surface_arrays(*surface), TypedArray<Array>(), surface_levels(*surface));
+					mesh->add_surface_from_arrays(surface->primitiveType, surface_arrays(*surface), TypedArray<Array>(), surface_levels(*surface), surface_format(*surface));
 					mesh->surface_set_material(mesh->get_surface_count() - 1, materials[m++]);
 				}
 				cache.insert(key, mesh);

@@ -47,6 +47,7 @@ sources = [
     cesium_build_utils.get_root_dir() + "/Utils/CesiumDebugUtils.cpp",
     cesium_build_utils.get_root_dir() + "/Utils/TileRayData.cpp",
     cesium_build_utils.get_root_dir() + "/Utils/TileDetail.cpp",
+    cesium_build_utils.get_root_dir() + "/Utils/TilePlants.cpp",
 ]
 
 
