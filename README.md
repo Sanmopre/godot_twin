@@ -82,6 +82,7 @@ godot --headless --path . --script res://tests/test_shadow_shapes.gd # merged, s
 godot --headless --path . --script res://tests/test_lod_fade.gd    # soft changes between levels of detail
 godot --path . --audio-driver Dummy --resolution 64x64 --script res://tests/test_bounced_light.gd    # bounced light (needs a window)
 godot --headless --path . --script res://tests/test_night_lamps.gd  # street lamps at night
+godot --headless --path . --script res://tests/test_night_windows.gd  # lit windows of facade pictures, not of dark bricks
 godot --headless --path . --script res://tests/test_flood_lights.gd  # floodlights of an apron
 godot --headless --path . --script res://tests/test_packed_pieces.gd  # pieces shared by tiles, in packed files
 godot --headless --path . --script res://tests/test_tile_buildings.gd  # which building a ray hits, damaged buildings
