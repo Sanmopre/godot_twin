@@ -46,7 +46,7 @@ func _initialize() -> void:
 	# 1 km north (meridian radius of curvature at this latitude), 100 m higher
 	_north = _camera_in_viewport(scene, "North")
 	var lat := deg_to_rad(LAT)
-	var radius_m := GeoViewCamera.WGS84_A * (1.0 - GeoViewCamera.WGS84_E2) / pow(1.0 - GeoViewCamera.WGS84_E2 * sin(lat) * sin(lat), 1.5)
+	var radius_m := GeoCamera.WGS84_A * (1.0 - GeoCamera.WGS84_E2) / pow(1.0 - GeoCamera.WGS84_E2 * sin(lat) * sin(lat), 1.5)
 	_north.set_lla(LAT + rad_to_deg(1000.0 / (radius_m + 1800.0)), LON, 1900.0)
 	_north.set_view(90.0, 0.0)
 

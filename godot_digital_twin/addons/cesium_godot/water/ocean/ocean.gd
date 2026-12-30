@@ -106,12 +106,7 @@ var _sea_height := NAN
 var _sea_height_at := -100000
 
 
-func _enter_tree() -> void:
-	get_tree().node_added.connect(_on_node_added)
-
-
 func _exit_tree() -> void:
-	get_tree().node_added.disconnect(_on_node_added)
 	if RenderingServer.frame_pre_draw.is_connected(_update_frame):
 		RenderingServer.frame_pre_draw.disconnect(_update_frame)
 	if _mesh_task >= 0:
@@ -146,7 +141,8 @@ func _ready() -> void:
 		wake.material = material
 		add_child(wake)
 	if tileset:
-		for tile in tileset.get_children():
+		tileset.tile_shown.connect(_check_tile)
+		for tile in tileset.get_shown_tiles():
 			_check_tile(tile)
 	if wave_mesh and shore:
 		_start_mesh()
@@ -244,13 +240,8 @@ static func is_sea_tile(tile: Node, sea_id := "coastline") -> bool:
 
 # -------------------------------------------------------------------------------------------------
 
-func _on_node_added(node: Node) -> void:
-	if tileset and node.get_parent() == tileset:
-		_check_tile.call_deferred(node)  # metadata and mesh are set by then
-
-
 func _check_tile(tile: Node) -> void:
-	if not is_instance_valid(tile) or not tile.is_inside_tree() or not is_sea_tile(tile, sea_osm_id):
+	if not is_sea_tile(tile, sea_osm_id):
 		return
 	var mi := tile as MeshInstance3D
 	mi.material_override = material

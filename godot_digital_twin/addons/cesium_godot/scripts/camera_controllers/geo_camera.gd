@@ -98,6 +98,7 @@ var zoom := 1.0
 ## Ellipsoid height of the terrain under the camera, NAN when no loaded tile is under it.
 ## Read only: updated every frame while fly_controls is on, or by terrain_height_now().
 var terrain_height := NAN
+var _terrain_seen := [] # where and with which tiles terrain_height was found (_update_terrain_height)
 var _zoom_target := 1.0
 var _shadow_light: DirectionalLight3D
 var _shadow_base := -1.0
@@ -214,6 +215,18 @@ func terrain_height_now() -> float:
 	return terrain_height
 
 
+## The same when the camera is over another place or other tiles are shown (finer ones can raise the surface under it).
+func _update_terrain_height() -> void:
+	var seen := [latitude, longitude, max_terrain_height, height > max_terrain_height + 10000.0]
+	for tileset in tilesets:
+		if tileset != null:
+			# (colliders say nothing when they change)
+			seen.append(tileset.get_tiles_revision() if tileset.build_ray_data else Engine.get_process_frames())
+	if seen != _terrain_seen:
+		_terrain_seen = seen
+		terrain_height_now()
+
+
 func _raycast_colliders(tileset: Cesium3DTileset, from: Vector3, to: Vector3) -> Dictionary:
 	var query := PhysicsRayQueryParameters3D.create(from, to)
 	query.hit_back_faces = true # tile colliders have an inverted winding
@@ -285,8 +298,7 @@ func _process(delta: float) -> void:
 			if Input.is_key_pressed(KEY_SHIFT):
 				speed *= 5.0
 			move_local(move.normalized() * speed * delta)
-		# Every frame, not only when moving: finer tiles can raise the surface under the camera
-		terrain_height_now()
+		_update_terrain_height()
 		if terrain_floor and not is_nan(terrain_height) and height < terrain_height + terrain_clearance:
 			set_lla(latitude, longitude, terrain_height + terrain_clearance)
 	if zoom != _zoom_target:

@@ -16,13 +16,11 @@
 #include "scene/3d/camera_3d.h"
 #endif
 
-
 #include "CesiumGeometry/IntersectionTests.h"
 #include "CesiumGeometry/Ray.h"
 #include "CesiumGeospatial/Cartographic.h"
 #include "CesiumGeospatial/Ellipsoid.h"
 #include "../Utils/CesiumMathUtils.h"
-
 
 namespace {
 
@@ -32,11 +30,14 @@ using CesiumGeospatial::Ellipsoid;
 /// The two conversions everything here goes through, in double precision: latitude and longitude in degrees, height in
 /// metres above the WGS84 ellipsoid.
 glm::dvec3 lla_of_ecef(const glm::dvec3& ecef) {
-	const std::optional<Cartographic> c = Ellipsoid::WGS84.cartesianToCartographic(ecef);
-	if (!c) { // the centre of the Earth has no latitude
+	const std::optional<glm::dvec3> ground = Ellipsoid::WGS84.scaleToGeodeticSurface(ecef);
+	if (!ground) { // the centre of the Earth has no latitude
 		return glm::dvec3(0.0, 0.0, -Ellipsoid::WGS84.getMaximumRadius());
 	}
-	return glm::dvec3(glm::degrees(c->latitude), glm::degrees(c->longitude), c->height);
+	// (Ellipsoid::cartesianToCartographic takes the arcsine, which is a centimetre off next to a pole)
+	const glm::dvec3 up = Ellipsoid::WGS84.geodeticSurfaceNormal(*ground);
+	const double height = glm::dot(ecef - *ground, up);
+	return glm::dvec3(glm::degrees(std::atan2(up.z, std::hypot(up.x, up.y))), glm::degrees(std::atan2(up.y, up.x)), height);
 }
 
 glm::dvec3 ecef_of_lla(const glm::dvec3& lla) {
@@ -204,7 +205,6 @@ const glm::dvec3& CesiumGeoreference::get_ecef_position() const
 	return this->m_ecefPosition;
 }
 
-
 void CesiumGeoreference::set_latitude(double lat) {
 	glm::dvec3 lla = this->get_lla();
 	lla.x = lat;
@@ -321,7 +321,6 @@ void CesiumGeoreference::_bind_methods()
 	ClassDB::bind_method(D_METHOD("get_tx_engine_to_ecef"), &CesiumGeoreference::get_tx_engine_to_ecef);
 	ClassDB::bind_method(D_METHOD("get_tx_ecef_to_engine"), &CesiumGeoreference::get_tx_ecef_to_engine);
 
-
 	ClassDB::bind_static_method("CesiumGeoreference", D_METHOD("ecef_to_lla", "x", "y", "z"), &CesiumGeoreference::ecef_to_lla);
 	ClassDB::bind_static_method("CesiumGeoreference", D_METHOD("lla_to_ecef", "latitude", "longitude", "height"), &CesiumGeoreference::lla_to_ecef);
 	ClassDB::bind_method(D_METHOD("ecef_to_lat_lon_alt_deg", "ecef"), &CesiumGeoreference::ecef_to_lat_lon_alt_deg);
@@ -332,7 +331,6 @@ void CesiumGeoreference::_bind_methods()
 	ClassDB::bind_method(D_METHOD("ray_to_surface", "origin", "direction"), &CesiumGeoreference::ray_to_surface);
 	ClassDB::bind_method(D_METHOD("get_ellipsoid_dimensions"), &CesiumGeoreference::get_ellipsoid_dimensions);
 	ClassDB::bind_method(D_METHOD("get_normal_at_surface_pos"), &CesiumGeoreference::get_normal_at_surface_pos);
-
 
 	ClassDB::bind_method(D_METHOD("get_ecef_x"), &CesiumGeoreference::get_ecef_x);
 	ClassDB::bind_method(D_METHOD("set_ecef_x", "ecefX"), &CesiumGeoreference::set_ecef_x);
@@ -354,7 +352,6 @@ void CesiumGeoreference::_bind_methods()
 	ClassDB::bind_method(D_METHOD("set_latitude", "latitude"), &CesiumGeoreference::set_latitude);
 	ClassDB::bind_method(D_METHOD("get_latitude"), &CesiumGeoreference::get_latitude);
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "latitude"), "set_latitude", "get_latitude");
-
 
 	// Longitude
 	ClassDB::bind_method(D_METHOD("set_longitude", "longitude"), &CesiumGeoreference::set_longitude);

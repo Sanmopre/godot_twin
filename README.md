@@ -86,9 +86,11 @@ godot --headless --path . --script res://tests/test_night_windows.gd  # lit wind
 godot --headless --path . --script res://tests/test_flood_lights.gd  # floodlights of an apron
 godot --headless --path . --script res://tests/test_packed_pieces.gd  # pieces shared by tiles, in packed files
 godot --headless --path . --script res://tests/test_tile_buildings.gd  # which building a ray hits, damaged buildings
-godot --headless --path . --script res://tests/test_beach_map.gd  # reading the sand from a terrain tile
+godot --headless --path . --script res://tests/test_tileset_changes.gd  # change of address, freed tilesets, rays against every triangle
+godot --headless --path . --script res://tests/test_globe_maths.gd  # latitude, longitude and height, also at the poles
 godot --headless --path . --script res://tests/test_shadow_stand_in.gd  # simple trees cast the shadows of detailed ones
 godot --path . --audio-driver Dummy --resolution 320x320 --script res://tests/test_plant_wind.gd    # trees and crops in the wind
+godot --path . --audio-driver Dummy --resolution 480x480 --script res://tests/test_surface_shader.gd  # the tiles' shader draws like Godot's: run it after a new Godot version
 godot --headless --path . --script res://tests/test_eye_adaptation.gd  # brightness does not flicker with slow frames
 godot --path . res://scenes/multiview_demo.tscn                     # multi-view demo
 ```
@@ -111,11 +113,12 @@ For the most accurate placement far from the origin:
    ├── addons/
    │   └── cesium_godot/
    │       ├── atmosphere/
+   │       ├── buildings/
    │       ├── clouds/
    │       ├── lib/
    │       ├── resources/
    │       ├── scripts/
-   │       ├── visuals/
+   │       ├── water/
    │       └── GodotDigitalTwin.gdextension
    └── project.godot
    ```
@@ -134,6 +137,27 @@ Add a `CesiumGeoreference` with a `Cesium3DTileset` child, and point the tileset
 | `https://tiles.example.org/my_city/tileset.json` | From a web server, `http://` or `https://`: see below |
 
 Relative URIs inside the tileset are resolved against the `tileset.json` location. See [`test_project/`](test_project/README.md) for a working example.
+
+A new `url` can be set at any time, also while tiles load: the old tiles go and the new tileset loads with the same settings. An empty one only unloads.
+
+### Tiles that come and go
+
+Code that works on the tiles does not have to search the scene for them:
+
+| `Cesium3DTileset` | |
+|---|---|
+| `tile_shown(tile)`, `tile_hidden(tile)` | Signals: a `Cesium3DTile` came into view or left it. The same tile can come back |
+| `get_shown_tiles()` | The tiles in view now |
+| `get_tiles_revision()` | A number that changes with every tile that comes or goes: ask again (a ray, a height) only when it did |
+| `Cesium3DTile.get_drawn_nodes()` | The meshes and instance batches a tile draws |
+
+`TileNodes.follow(self, tileset, callable)` calls back with every drawn node, those already there included, also of the tilesets that
+stand in for damaged buildings. To add something to the tiles' own materials, use **TileMaterials** (`atmosphere/tile_materials.gd`):
+every user gives lines of shader code, and it joins those of all of them in one shader per kind of material
+(`atmosphere/surface_shader.gd`, written to draw exactly like Godot's `StandardMaterial3D`; `test_surface_shader.gd` compares them).
+
+`CesiumGeoreference.lla_to_ecef(latitude, longitude, height)` and `ecef_to_lla(x, y, z)` convert coordinates in 64 bits (degrees, metres
+above the ellipsoid), without a node: they are static.
 
 ### From a web server
 
@@ -449,7 +473,7 @@ data. `GeoCamera.terrain_floor` and the ocean's ShoreField use it when it is on.
 Besides the place, a hit has the `node` and `surface`, and what the tile knows about it:
 
 - `surface_material`: the material's `surface_material` (glTF extras), e.g. `"asphalt"`;
-- `uv`: only on terrain with a map of land-cover classes (material meta `landcover_class_texture`);
+- `landcover_class`: only on terrain with a map of land-cover classes (material extras `landcover_class_texture`): the class at that place;
 - `feature`: the properties of the feature hit (`EXT_mesh_features` or `EXT_instance_features` with `EXT_structural_metadata`), e.g. a
   building's `ref`, `name` and `height`.
 
