@@ -4,8 +4,8 @@ extends Node
 ##
 ## Every GeoCamera and GeoViewCamera joins the "geo_cameras" group; the first one to enter
 ## the tree adds one GeoViews node under the root. Each frame, after the cameras and the
-## scripts moving them (process priority 50) and before CelestialLights (100), Atmosphere
-## (110) and VolumetricClouds (120) read the engine frame, it:
+## scripts moving them (process priority 50) and before those that read the
+## engine frame (100 and up: sun, sky, clouds), it:
 ##   1. moves the floating origin to the GeoViewCamera that drives it (if any),
 ##   1b. calls `place_on_origin()` on the nodes of the PLACERS group: whatever places nodes
 ##      from geodetic or ECEF positions (vehicles...) does it there, once the origin is final
@@ -84,7 +84,7 @@ static func update(tree: SceneTree) -> void:
 			if not by_tileset.has(tileset):
 				by_tileset[tileset] = []
 			by_tileset[tileset].append(cam)
-	# Cameras that draw nothing but need the tiles they see (BouncedLight: the surroundings, also behind the camera)
+	# Cameras that draw nothing but need the tiles they see (Iris' BouncedLight: the surroundings, also behind the camera)
 	for node in tree.get_nodes_in_group(TILE_VIEWS):
 		var views: Dictionary = node.tile_views()
 		for tileset in views:

@@ -6,7 +6,7 @@ extends Camera3D
 ## latitude / longitude / height in 64-bit floats, and moving it moves the
 ## CesiumGeoreference origin instead, so tiles near the camera always have small,
 ## precise coordinates. With the georeference in the Local Horizontal frame (the
-## default), +Y is "up" at the camera: this is what the Atmosphere sky expects.
+## default), +Y is "up" at the camera: this is what Godot's skies expect.
 ##
 ## Tiles: GeoViews updates the tilesets every frame with this camera and every GeoViewCamera
 ## (multi-view: other viewports, attached display channels...), see geo_view_camera.gd.
@@ -21,7 +21,7 @@ extends Camera3D
 ## Zoom: tiles are selected from the camera's projection, so a zoomed-in region loads the
 ## detail it would have seen from close by. Mouse look slows down with the zoom, and the
 ## sun's shadow range (`zoom_shadows`) grows with it so distant zoomed-in areas keep shadows.
-## Time keys (with a CelestialClock in the scene, `time_keys`):
+## Time keys (`time_keys`, with a clock in the scene: a node of the group "celestial_clock" with add_hours(hours) and time_scale):
 ##   PgUp / PgDn = +-1 hour, Home = toggle time-lapse (x1800).
 ##
 ## Driving it from code: set_lla(), set_view(), move_local(), set_zoom(), or set the exported
@@ -46,7 +46,7 @@ signal moved
 @export_group("Controls")
 ## Built-in mouse + keyboard free-fly controls.
 @export var fly_controls := true
-## PgUp / PgDn / Home change the CelestialClock time.
+## PgUp / PgDn / Home change the time of the scene's clock.
 @export var time_keys := true
 @export var mouse_sensitivity := 0.2
 @export var speed_factor := 1.0
@@ -86,7 +86,7 @@ signal moved
 @export var max_terrain_height := 9000.0
 
 @export_group("Lighting")
-## Optional. Without a CelestialLights node in the scene, this light is aimed from a
+## Optional. Without a node of the group "celestial_lights" in the scene, this light is aimed from a
 ## fixed south-west direction, 50 degrees up (the engine frame turns as the camera
 ## moves, so a static light would drift).
 @export var fallback_sun_light: DirectionalLight3D
@@ -274,12 +274,12 @@ func _unhandled_input(event: InputEvent) -> void:
 				else:
 					speed_factor = clampf(speed_factor * pow(1.25, wheel * notches), 0.01, 100.0)
 	if time_keys and event is InputEventKey and event.pressed and not event.echo:
-		var clock := get_tree().get_first_node_in_group(&"celestial_clock") as CelestialClock
+		var clock := get_tree().get_first_node_in_group(&"celestial_clock")
 		if clock != null:
 			match event.keycode:
-				KEY_PAGEUP: clock.add_hours(1.0)
-				KEY_PAGEDOWN: clock.add_hours(-1.0)
-				KEY_HOME: clock.time_scale = 1800.0 if clock.time_scale < 2.0 else 1.0
+				KEY_PAGEUP: clock.call(&"add_hours", 1.0)
+				KEY_PAGEDOWN: clock.call(&"add_hours", -1.0)
+				KEY_HOME: clock.set(&"time_scale", 1800.0 if float(clock.get(&"time_scale")) < 2.0 else 1.0)
 
 
 func _process(delta: float) -> void:

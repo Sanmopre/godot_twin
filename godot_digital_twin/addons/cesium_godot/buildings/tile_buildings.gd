@@ -215,7 +215,7 @@ func _process(_delta: float) -> void:
 			companion_added.emit(c.next)
 		_changes.erase(ref)
 		state_shown.emit(ref, c.state)
-		for node in get_tree().get_nodes_in_group(GeoViews.TILE_VIEWS): # BouncedLight: the light around has changed
+		for node in get_tree().get_nodes_in_group(GeoViews.TILE_VIEWS): # what they see has changed
 			if node.has_method(&"refresh"):
 				node.call(&"refresh")
 
