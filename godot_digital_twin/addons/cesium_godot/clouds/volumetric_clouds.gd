@@ -12,7 +12,8 @@ extends Node
 ##
 ## Layers: the Layer settings below are the main layer (cloud_type: cumulus by default); extra_layers add up to
 ## two more volumetric layers (CloudLayer: cumulus, stratocumulus, stratus) and a cirrus sheet. Layers should not
-## overlap in height. Each layer samples the noise at its own offset, so layers do not repeat each other.
+## overlap in height. Places with a weather of their own (Atmosphere.areas) bring up to three layers each, and veils: the
+## curtain of rain or snow below them, haze and fog. Those of the nearest areas are drawn. Each layer samples the noise at its own offset, so layers do not repeat each other.
 
 @export var atmosphere: Atmosphere
 @export var georeference: CesiumGeoreference
@@ -82,8 +83,13 @@ extends Node
 ## Temporal accumulation (0 = off, 0.9 = smooth but slower to react).
 @export_range(0.0, 0.95) var accumulation := 0.8
 
-## Volumetric layers drawn at most (the main layer included).
+## Volumetric layers of the scene drawn at most (the main layer included), and of an area.
 const MAX_LAYERS := 3
+## Layers and veils drawn at most, with those of the areas, and areas that push the scene's clouds aside (as in PARAMS).
+const MAX_DRAWN := 10
+const MAX_HOLES := 4
+## Type of a veil in the shaders (after CloudLayer.Type).
+const VEIL := 4
 ## Extinction of the densest cloud of each type (1/m), for extra layers (the main layer uses `extinction`).
 const TYPE_EXTINCTION := [0.04, 0.03, 0.02, 0.0]
 ## Noise scales of each type relative to the Shape settings: large, medium, small, coverage map.
@@ -92,8 +98,9 @@ const TYPE_SCALES := [Vector4(1.0, 1.0, 1.0, 1.0), Vector4(0.45, 0.6, 0.8, 0.6),
 
 ## Floats of the parameters after the four camera matrices (CloudParams in cloud_shaders.gd).
 const LAYER_OFFSET := 44
-const LAYER_FLOATS := 24
-const TAIL_FLOATS := LAYER_OFFSET + MAX_LAYERS * LAYER_FLOATS
+const LAYER_FLOATS := 32
+const HOLES_OFFSET := LAYER_OFFSET + MAX_DRAWN * LAYER_FLOATS
+const TAIL_FLOATS := HOLES_OFFSET + MAX_HOLES * 8
 
 const CloudShaders := preload("cloud_shaders.gd")
 
@@ -301,6 +308,7 @@ func _process(delta: float) -> void:
 				cirrus = l
 		elif volumes.size() < MAX_LAYERS:
 			volumes.append(l)
+	var holes := _add_areas(volumes)
 
 	var tail := PackedFloat32Array()
 	tail.resize(TAIL_FLOATS)
@@ -320,11 +328,23 @@ func _process(delta: float) -> void:
 		var s := cirrus_scale
 		_put(tail, 36, Vector3(cirrus.base, cirrus.coverage, cirrus_opacity * minf(cirrus.density, 1.0)), s)
 		_put(tail, 40, Vector3(fposmod(east_north.x + 31337.0, s * 10.0), fposmod(east_north.y + 7331.0, s * 10.0), 0.0), 0.0)
+	tail[42] = float(holes.size())
+	for i in holes.size():
+		_put_area(tail, HOLES_OFFSET + i * 8, holes[i])
 	for i in volumes.size():
 		var l: Dictionary = volumes[i]
+		if l.has("area"):
+			_put_area(tail, LAYER_OFFSET + i * LAYER_FLOATS + 24, l.area)
+		if l.type == VEIL:
+			var veil_at := LAYER_OFFSET + i * LAYER_FLOATS
+			_put(tail, veil_at, Vector3(l.base, maxf(l.top, l.base + 10.0), 1.0), 1.0)
+			_put(tail, veil_at + 4, Vector3(float(VEIL), l.extinction, l.sky), l.uneven)
+			_put(tail, veil_at + 20, Vector3(fposmod(east_north.x, SHOWER_SIZE * 100.0), fposmod(east_north.y, SHOWER_SIZE * 100.0), SHOWER_SIZE), 0.0)
+			continue
 		var scales: Vector4 = TYPE_SCALES[l.type]
 		# Each layer samples the noise somewhere else
-		var shift := PackedFloat64Array([shifted[0] + i * 7919.0, shifted[1] + i * 15485.0, shifted[2] + i * 3571.0])
+		var n: float = l.get("pattern", i)
+		var shift := PackedFloat64Array([shifted[0] + n * 7919.0, shifted[1] + n * 15485.0, shifted[2] + n * 3571.0])
 		var at := LAYER_OFFSET + i * LAYER_FLOATS
 		_put(tail, at, Vector3(l.base, maxf(l.top, l.base + 10.0), l.coverage), l.density)
 		_put(tail, at + 4, Vector3(float(l.type), l.extinction, l.sharpness), detail_power)
@@ -336,7 +356,7 @@ func _process(delta: float) -> void:
 		_put(tail, at + 12, _wrapped(shift, sm), sm)
 		_put(tail, at + 16, _wrapped(shift, ss), ss)
 		# 2D coverage map in the anchor's tangent plane (distortion negligible over a few 100 km)
-		_put(tail, at + 20, Vector3(fposmod(east_north.x + i * 52361.0, sx), fposmod(east_north.y + i * 18913.0, sx), sx), 0.0)
+		_put(tail, at + 20, Vector3(fposmod(east_north.x + n * 52361.0, sx), fposmod(east_north.y + n * 18913.0, sx), sx), 0.0)
 	_effect.parameter_tail = tail
 	_update_shadows(tail, engine_to_ecef, volumes)
 	_update_sun_share(delta)
@@ -345,6 +365,71 @@ func _process(delta: float) -> void:
 	_effect.resolution_divider = resolution_divider
 	_effect.accumulation = accumulation
 	_effect.active = true
+
+
+# --- Areas with a weather of their own -----------------------------------------------------
+
+## Size (m) of the pattern of showers in a curtain of rain.
+const SHOWER_SIZE := 45000.0
+
+
+## Adds the layers and veils of the areas in view, nearest first, as far as there is room. Returns the areas that push the
+## scene's clouds aside.
+func _add_areas(volumes: Array[Dictionary]) -> Array[WeatherArea]:
+	var near: Array[Array] = []
+	for area in atmosphere.areas:
+		var far := area.centre_in_engine(georeference).length() - maxf(area.half_size.x, area.half_size.y)
+		if far < max_distance:
+			near.append([far, area])
+	near.sort_custom(func(a, b): return a[0] < b[0])
+	var holes: Array[WeatherArea] = []
+	for pair in near:
+		var area: WeatherArea = pair[1]
+		var own := area_layers(area)
+		if volumes.size() + own.size() > MAX_DRAWN or (area.own_clouds and holes.size() == MAX_HOLES):
+			continue
+		volumes.append_array(own)
+		if area.own_clouds:
+			holes.append(area)
+	return holes
+
+
+## The layers and veils of an area, as in active_layers().
+func area_layers(area: WeatherArea) -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	if area.own_clouds:
+		for l in area.clouds:
+			if l != null and l.coverage > 0.0 and l.density > 0.0 and l.type != CloudLayer.Type.CIRRUS and out.size() < MAX_LAYERS:
+				# Its pattern goes with the place, whichever areas there are
+				var pattern := float(absi(hash([snappedf(area.latitude, 0.001), snappedf(area.longitude, 0.001), out.size()])) % 1000)
+				out.append({"type": l.type, "base": l.base, "top": l.top, "coverage": l.coverage, "density": l.density,
+						"extinction": TYPE_EXTINCTION[l.type], "sharpness": sharpness, "pattern": pattern, "area": area})
+	var falls := rain_extinction(area.precipitation, area.precipitation_intensity)
+	var hazy := 3.912 / area.visibility if area.visibility > 0.0 else 0.0
+	if maxf(falls, hazy) > 0.0:
+		# Below the clouds less of the sky's light arrives
+		out.append({"type": VEIL, "base": -500.0, "top": area.rain_top, "extinction": maxf(falls, hazy),
+				"sky": 0.4 if falls > 0.0 else 1.0, "uneven": 0.7 if falls > hazy * 0.5 else 0.0, "area": area})
+	if area.fog_visibility > 0.0 and area.fog_top > area.fog_base:
+		out.append({"type": VEIL, "base": area.fog_base, "top": area.fog_top, "extinction": 3.912 / area.fog_visibility,
+				"sky": 1.0, "uneven": 0.0, "area": area})
+	return out
+
+
+## Extinction (1/m) of falling rain, hail or snow, from how much falls: rain after Carbonneau (1.076 R^0.67 dB/km), wet
+## snow after Gebhart (3.79 S^0.72 dB/km).
+static func rain_extinction(type: int, intensity: float) -> float:
+	var mm_h := intensity * GroundWeather.HEAVY_MM_H
+	match type:
+		Precipitation.Type.RAIN, Precipitation.Type.HAIL: return 1.076 * pow(mm_h, 0.67) / 4343.0
+		Precipitation.Type.SNOW: return 3.79 * pow(mm_h, 0.72) / 4343.0
+	return 0.0
+
+
+func _put_area(out: PackedFloat32Array, at: int, area: WeatherArea) -> void:
+	var box := area.box_in_engine(georeference)
+	_put(out, at, Vector3(box.x, box.y, box.z), box.w)
+	_put(out, at + 4, Vector3(area.border(), 1.0 if area.is_round else 0.0, 0.0), 0.0)
 
 
 # --- Cloud shadows ------------------------------------------------------------------------
@@ -356,13 +441,16 @@ func _update_shadows(tail: PackedFloat32Array, engine_to_ecef: Basis, volumes: A
 	var sun := atmosphere.celestial_lights.sun_direction
 	if ap == null:
 		return
-	if shadow_strength <= 0.0 or volumes.is_empty() or sun.y < 0.02 or _shadow_failed:
+	# What can shade the square around the camera
+	var shading := volumes.filter(func(l): return l.type != VEIL and (not l.has("area")
+			or l.area.centre_in_engine(georeference).length() < maxf(l.area.half_size.x, l.area.half_size.y) + shadow_extent * 1.5))
+	if shadow_strength <= 0.0 or shading.is_empty() or sun.y < 0.02 or _shadow_failed:
 		ap.cloud_shadow_strength = 0.0
 		atmosphere.cloud_sun_transmittance = 1.0
 		_sun_here = 1.0
 		return
 	var lowest := INF
-	for l in volumes:
+	for l in shading:
 		lowest = minf(lowest, l.base)
 	# The square on the plane of the lowest base, around the point the sun shines through onto the ground below the
 	# camera (ground taken at the ellipsoid)

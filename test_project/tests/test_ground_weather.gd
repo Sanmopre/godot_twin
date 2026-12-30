@@ -19,6 +19,7 @@ func _initialize() -> void:
 func _run() -> void:
 	_test_course()
 	_test_code()
+	_test_areas()
 	if RenderingServer.get_rendering_device() != null:
 		await _test_street()
 	else:
@@ -59,6 +60,38 @@ func _test_course() -> void:
 	_check(is_equal_approx(a._time, 34.5) and a._time == b._time, "computers with one clock draw the same rings")
 	for node in [g, a, b]:
 		node.free()
+
+
+## A place with a weather of its own (WeatherArea).
+func _test_areas() -> void:
+	var storm := WeatherArea.new()
+	storm.latitude = 40.0
+	storm.longitude = 20.0
+	storm.edge = 2000.0
+	_check(storm.share_at(40.0, 20.0) == 1.0 and storm.share_at(40.2, 20.0) == 0.0, "an area ends at its border")
+	_check(absf(storm.share_at(40.0 + 9000.0 / WeatherArea.METRES_PER_DEGREE, 20.0) - 0.5) < 0.05, "softly")
+	storm.half_size = Vector2(20000.0, 5000.0)
+	_check(storm.share_at(40.0, 20.1) > 0.9 and storm.share_at(40.09, 20.0) == 0.0, "it can be longer than it is wide")
+	storm.precipitation = Precipitation.Type.SNOW
+	storm.precipitation_intensity = 1.0
+	storm.own_clouds = true
+	storm.clouds = [CloudLayer.make(CloudLayer.Type.CUMULUS, CloudLayer.Amount.OVERCAST, 1000.0, 9000.0)]
+	var same := WeatherArea.unpack(storm.pack())
+	_check(same.pack() == storm.pack() and same.clouds.size() == 1 and same.clouds[0].top == 9000.0, "it goes to other computers and back")
+
+	var air := Atmosphere.new()
+	air.areas = [storm]
+	_check(air.precipitation_at(40.0, 20.0, 500.0).type == Precipitation.Type.SNOW, "it snows there")
+	_check(air.precipitation_at(41.0, 20.0, 500.0).type == Precipitation.Type.NONE, "and not beside it")
+	var g := GroundWeather.new()
+	g.atmosphere = air
+	_check(g.is_dry() and g.ground_at(40.0, 20.0) == Vector3.ZERO, "dry to begin with")
+	storm.fixed_snow_depth = 0.2
+	storm.fixed_wetness = 0.0
+	g._process(0.1)
+	_check(is_equal_approx(g.ground_at(40.0, 20.0).z, 0.2) and g.ground_at(41.0, 20.0).z == 0.0 and not g.is_dry(), "snow on the ground of the place only")
+	g.free()
+	air.free()
 
 
 func _test_code() -> void:

@@ -22,7 +22,7 @@ extends CompositorEffect
 
 const CloudShaders := preload("cloud_shaders.gd")
 ## Floats of CloudParams: four matrices and VolumetricClouds.TAIL_FLOATS, rounded up.
-const PARAMS_FLOATS := 192
+const PARAMS_FLOATS := 464
 
 ## Fed by VolumetricClouds (main thread) every frame.
 ## Cloud parameters after the four camera matrices (see CloudParams in cloud_shaders.gd).
