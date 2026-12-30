@@ -8,6 +8,7 @@ extends Node
 ## - Only what lies under the open sky gets any of it: a picture from above (256 m around the camera, 25 cm a pixel, taken
 ##   again when the camera has moved on or tiles have loaded) says what is under a roof, an awning, a bridge or a balcony,
 ##   and where the ground is lower than around it: along kerbs and in worn hollows. Farther away all that looks up counts.
+## - Places with a weather of their own (Atmosphere.areas) have stores of their own; the nearest four are shown.
 ## - The materials of the tiles keep their StandardMaterial3D; the shader behind them gets the lines for it
 ##   (TileMaterials), and does next to nothing in dry weather.
 ## - The pattern of puddles and patches is fixed to the Earth: it stays while the origin moves, and is the same on every
@@ -75,6 +76,11 @@ const KINDS := {
 @export_range(-1.0, 1.0) var fixed_puddles := -1.0
 @export_range(-1.0, 0.5, 0.001) var fixed_snow_depth := -1.0
 
+## Places of their own that the shaders know at a time.
+const MOST_PLACES := 4
+## An area that is there when Iris starts has had its weather for a while (s after the start).
+const START_SECONDS := 10.0
+
 ## For tests and the debug panel: how often the map was taken.
 var map_updates := 0
 
@@ -99,6 +105,8 @@ var _quiet := 0.0
 var _since := 1e9
 var _time := 0.0
 var _started := false
+var _age := 0.0
+var _seen := {} # areas whose stores have begun
 var _whiteness := 0.0 # when the bounced light was last told
 var _wet_told := 0.0
 static var _globals_added := false
@@ -185,9 +193,38 @@ static func _make_noise() -> ImageTexture3D:
 	return texture
 
 
-## Whether anything lies on the ground.
+## Whether anything lies on the ground, also in one of the areas.
 func is_dry() -> bool:
-	return maxf(wetness, maxf(puddles, snow_depth)) <= 0.001
+	return maxf(wetness, maxf(puddles, snow_depth)) <= 0.001 \
+			and _areas().all(func(a): return maxf(a.wetness, maxf(a.puddles, a.snow_depth)) <= 0.001)
+
+
+## Film of water, puddles and snow (m) under the open sky at a place.
+func ground_at(latitude: float, longitude: float) -> Vector3:
+	var now := Vector3(wetness, puddles, snow_depth)
+	for area in _nearest():
+		now = now.lerp(Vector3(area.wetness, area.puddles, area.snow_depth), area.share_at(latitude, longitude))
+	return now
+
+
+func _areas() -> Array[WeatherArea]:
+	var none: Array[WeatherArea] = []
+	return atmosphere.areas if atmosphere != null else none
+
+
+## The areas that the shaders show, the nearest to the camera. In the order in which they were given: the last one lies on top.
+func _nearest() -> Array[WeatherArea]:
+	var areas := _areas()
+	if areas.size() <= MOST_PLACES or georeference == null:
+		return areas.slice(0, MOST_PLACES)
+	var far := areas.map(func(a: WeatherArea): return a.centre_in_engine(georeference).length() - maxf(a.half_size.x, a.half_size.y))
+	var sorted := far.duplicate()
+	sorted.sort()
+	var out: Array[WeatherArea] = []
+	for i in areas.size():
+		if far[i] <= sorted[MOST_PLACES - 1] and out.size() < MOST_PLACES:
+			out.append(areas[i])
+	return out
 
 
 # --- The course of the weather --------------------------------------------------------------
@@ -207,13 +244,22 @@ func _process(delta: float) -> void:
 			advance(3600.0, rain, snow) # it was raining before the start
 		else:
 			advance(delta * speed, rain, snow)
+		_advance_areas(delta, rain, snow)
 	_started = true
+	_age += delta
 	if fixed_wetness >= 0.0:
 		wetness = fixed_wetness
 	if fixed_puddles >= 0.0:
 		puddles = fixed_puddles
 	if fixed_snow_depth >= 0.0:
 		snow_depth = fixed_snow_depth
+	for area in _areas():
+		if area.fixed_wetness >= 0.0:
+			area.wetness = area.fixed_wetness
+		if area.fixed_puddles >= 0.0:
+			area.puddles = area.fixed_puddles
+		if area.fixed_snow_depth >= 0.0:
+			area.snow_depth = area.fixed_snow_depth
 	if _tile_materials == null:
 		return
 	_update_map(delta)
@@ -221,28 +267,57 @@ func _process(delta: float) -> void:
 	_tell_bounced_light()
 
 
+## The areas' own stores. A new one begins with what lies there from the scene's weather.
+func _advance_areas(delta: float, scene_rain: float, scene_snow: float) -> void:
+	var seen := {}
+	for area in _areas():
+		var rain := scene_rain
+		var snow := scene_snow
+		if area.precipitation != WeatherArea.AS_THE_SCENE:
+			var water := area.precipitation_intensity * HEAVY_MM_H if area.precipitation != Precipitation.Type.NONE else 0.0
+			snow = water if area.precipitation == Precipitation.Type.SNOW else 0.0
+			rain = water - snow
+		var seconds := delta * speed
+		if not _seen.has(area):
+			area.wetness = wetness
+			area.puddles = puddles
+			area.snow_depth = snow_depth
+			if _age < START_SECONDS and rain + snow > 0.0:
+				seconds = 3600.0
+		seen[area] = true
+		_advance_store(area, seconds, rain, snow, area.wind_speed)
+	_seen = seen
+
+
 ## The stores after `seconds` of rain and snow (mm of water an hour).
 func advance(seconds: float, rain: float, snow: float) -> void:
+	_advance_store(self, seconds, rain, snow, -1.0)
+
+
+## The same for the stores of this node or of an area; wind below 0: the scene's.
+func _advance_store(store: Object, seconds: float, rain: float, snow: float, wind: float) -> void:
 	var hours := seconds / 3600.0
-	var wind := atmosphere.wind_speed if atmosphere != null else 0.0
+	if wind < 0.0:
+		wind = atmosphere.wind_speed if atmosphere != null else 0.0
 	var sun := 0.5
 	if atmosphere != null and atmosphere.celestial_lights != null:
 		sun = clampf(atmosphere.celestial_lights.sun_direction.y * 2.0, 0.0, 1.0) * atmosphere.cloud_sun_share
+	var depth: float = store.snow_depth
 	if snow > 0.0:
-		snow_depth = minf(snow_depth + snow * hours * SNOW_PER_WATER / 1000.0, DEEPEST_SNOW)
+		store.snow_depth = minf(depth + snow * hours * SNOW_PER_WATER / 1000.0, DEEPEST_SNOW)
 	else:
-		var melted := minf(snow_depth, (thaw * lerpf(0.6, 1.6, sun) + rain * 0.4) / 100.0 * hours)
+		var melted := minf(depth, (thaw * lerpf(0.6, 1.6, sun) + rain * 0.4) / 100.0 * hours)
 		if melted > 0.0:
-			snow_depth -= melted
+			store.snow_depth = depth - melted
 			rain += melted * 1000.0 / SNOW_PER_WATER / maxf(hours, 1e-9)
 	if rain > 0.0:
-		wetness = minf(wetness + rain * hours / FILM_MM, 1.0)
-		puddles = minf(puddles + rain * hours / PUDDLE_MM, 1.0)
+		store.wetness = minf(store.wetness + rain * hours / FILM_MM, 1.0)
+		store.puddles = minf(store.puddles + rain * hours / PUDDLE_MM, 1.0)
 	else:
 		# In the sun with some wind a street is dry in a good quarter of an hour, its puddles in two hours
 		var drying := lerpf(0.4, 1.6, sun) * (1.0 + wind / 6.0) * hours
-		wetness = maxf(wetness - drying * 2.2, 0.0)
-		puddles = maxf(puddles - drying * 0.35, 0.0)
+		store.wetness = maxf(store.wetness - drying * 2.2, 0.0)
+		store.puddles = maxf(store.puddles - drying * 0.35, 0.0)
 
 
 func _publish() -> void:
@@ -252,6 +327,17 @@ func _publish() -> void:
 	var there := not map.is_empty()
 	RenderingServer.global_shader_parameter_set(&"ground_weather",
 			Vector4(wetness, puddles, snow_depth, 1.0 if there else 0.0) if enabled else Vector4.ZERO)
+	var places := Projection(Vector4.ZERO, Vector4.ZERO, Vector4.ZERO, Vector4.ZERO)
+	var stores := places
+	var nearest: Array[WeatherArea] = []
+	if enabled and georeference != null:
+		nearest = _nearest()
+	for i in nearest.size():
+		var a := nearest[i]
+		places[i] = a.box_in_engine(georeference)
+		stores[i] = Vector4(a.wetness, a.puddles, a.snow_depth, a.border() * (1.0 if a.is_round else -1.0))
+	RenderingServer.global_shader_parameter_set(&"ground_weather_places", places)
+	RenderingServer.global_shader_parameter_set(&"ground_weather_stores", stores)
 	if not enabled or is_dry():
 		return
 	var to_earth := turn.inverse()
@@ -262,21 +348,25 @@ func _publish() -> void:
 		RenderingServer.global_shader_parameter_set(&"ground_weather_frame", Projection(
 				Transform3D(scale, Vector3(0.5, 0.0, 0.5)) * _place_in_engine(map).affine_inverse()))
 	var from := Vector3.ZERO
-	if atmosphere != null and atmosphere.precipitation in [Precipitation.Type.RAIN, Precipitation.Type.HAIL]:
+	var falls := _falls_here()
+	if not falls.is_empty() and falls.type in [Precipitation.Type.RAIN, Precipitation.Type.HAIL]:
 		# East-up-south axes at the camera, as the Atmosphere wants them
-		var wind := deg_to_rad(atmosphere.wind_direction)
-		from = Vector3(sin(wind) * atmosphere.wind_speed, 7.5, -cos(wind) * atmosphere.wind_speed).normalized() \
-				* maxf(atmosphere.precipitation_intensity, 0.05)
+		var wind := deg_to_rad(falls.wind_direction)
+		from = Vector3(sin(wind) * falls.wind_speed, 7.5, -cos(wind) * falls.wind_speed).normalized() * maxf(falls.intensity, 0.05)
 	RenderingServer.global_shader_parameter_set(&"ground_weather_rain", Vector4(from.x, from.y, from.z, _time))
 
 
 ## A white or a dark ground lights the walls differently.
 func _tell_bounced_light() -> void:
-	var white := smoothstep(0.0, 0.03, snow_depth)
-	if absf(white - _whiteness) < 0.2 and absf(wetness - _wet_told) < 0.35:
+	var here := Vector3(wetness, puddles, snow_depth)
+	if not _areas().is_empty():
+		var lla := _lla()
+		here = ground_at(lla[0], lla[1])
+	var white := smoothstep(0.0, 0.03, here.z)
+	if absf(white - _whiteness) < 0.2 and absf(here.x - _wet_told) < 0.35:
 		return
 	_whiteness = white
-	_wet_told = wetness
+	_wet_told = here.x
 	get_tree().call_group(&"bounced_light", &"refresh")
 
 
@@ -352,7 +442,8 @@ func _update_map(delta: float) -> void:
 		_shown = 1 - _shown
 		map_updates += 1
 		RenderingServer.global_shader_parameter_set(&"ground_weather_map", _wrappers[_shown].get_rid())
-	var raining := atmosphere != null and atmosphere.precipitation != Precipitation.Type.NONE
+	var raining := atmosphere != null and (atmosphere.precipitation != Precipitation.Type.NONE
+			or _areas().any(func(a): return a.precipitation > Precipitation.Type.NONE))
 	var eye := _camera()
 	if not enabled or eye == null or not RenderingServer.render_loop_enabled or (is_dry() and not raining):
 		return
@@ -400,6 +491,21 @@ func _ecef() -> PackedFloat64Array:
 	if georeference == null:
 		return PackedFloat64Array([0.0, 0.0, 0.0])
 	return PackedFloat64Array([georeference.get(&"ecefX"), georeference.get(&"ecefY"), georeference.get(&"ecefZ")])
+
+
+func _lla() -> PackedFloat64Array:
+	var e := _ecef()
+	return GeoViewCamera.ecef_to_lla(e[0], e[1], e[2])
+
+
+## What falls where the engine's origin is (the camera).
+func _falls_here() -> Dictionary:
+	if atmosphere == null:
+		return {}
+	if georeference == null:
+		return atmosphere.precipitation_at(0.0, 0.0, 0.0)
+	var lla := _lla()
+	return atmosphere.precipitation_at(lla[0], lla[1], lla[2])
 
 
 func _turn() -> Basis:
