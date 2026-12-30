@@ -12,6 +12,7 @@ const DEPTHS := ["depth_draw_opaque", "depth_draw_always", "depth_draw_never"]
 const CULLS := ["cull_back", "cull_front", "cull_disabled"]
 const DIFFUSES := ["diffuse_burley", "diffuse_lambert", "diffuse_lambert_wrap", "diffuse_toon"]
 const SPECULARS := ["specular_schlick_ggx", "specular_toon", "specular_disabled"]
+const HOLE_EDGES := ["", "alpha_to_coverage", "alpha_to_coverage_and_one"]
 const CHANNELS := ["r", "g", "b", "a", "gray"]
 const CHANNEL_WEIGHTS := ["vec4(1.0, 0.0, 0.0, 0.0)", "vec4(0.0, 1.0, 0.0, 0.0)", "vec4(0.0, 0.0, 1.0, 0.0)",
 	"vec4(0.0, 0.0, 0.0, 1.0)", "vec4(0.333333, 0.333333, 0.333333, 0.0)"]
@@ -33,8 +34,7 @@ const OTHER_FLAGS := {
 }
 const OTHER_FEATURES := {
 	BaseMaterial3D.FEATURE_ANISOTROPY: "anisotropy", BaseMaterial3D.FEATURE_HEIGHT_MAPPING: "a height map",
-	BaseMaterial3D.FEATURE_SUBSURFACE_SCATTERING: "subsurface scattering", BaseMaterial3D.FEATURE_REFRACTION: "refraction",
-	BaseMaterial3D.FEATURE_SUBSURFACE_TRANSMITTANCE: "transmittance", BaseMaterial3D.FEATURE_DETAIL: "a detail layer",
+	BaseMaterial3D.FEATURE_REFRACTION: "refraction", BaseMaterial3D.FEATURE_DETAIL: "a detail layer",
 	BaseMaterial3D.FEATURE_BENT_NORMAL_MAPPING: "a bent normal map",
 }
 
@@ -79,6 +79,10 @@ class Kind:
 	var rim := false
 	var clearcoat := false
 	var grow := false
+	var hole_edges := 0 # antialiasing of the edges of holes (ALPHA_ANTIALIASING_*)
+	var scattering := false # light in the skin
+	var skin := false
+	var transmittance := false
 
 	func _init(m: BaseMaterial3D) -> void:
 		orm = m is ORMMaterial3D
@@ -109,11 +113,16 @@ class Kind:
 		rim = m.rim_enabled
 		clearcoat = m.clearcoat_enabled
 		grow = m.grow
+		if transparency in [BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR, BaseMaterial3D.TRANSPARENCY_ALPHA_HASH]:
+			hole_edges = m.alpha_antialiasing_mode
+		scattering = m.subsurf_scatter_enabled
+		skin = scattering and m.subsurf_scatter_skin_mode
+		transmittance = m.subsurf_scatter_transmittance_enabled
 
 	func key() -> Array:
 		return [orm, shading, blend, depth_draw, cull, diffuse, specular, filter, repeat, transparency, distance_fade,
 			roughness_channel, modes, srgb_colors, vertex_colors, srgb_albedo, normal_map, emission, emission_adds, emission_uv2,
-			occlusion, occlusion_uv2, backlight, rim, clearcoat, grow]
+			occlusion, occlusion_uv2, backlight, rim, clearcoat, grow, hole_edges, scattering, skin, transmittance]
 
 	func is_lit() -> bool:
 		return shading != BaseMaterial3D.SHADING_MODE_UNSHADED
@@ -139,9 +148,6 @@ static func missing(m: BaseMaterial3D) -> String:
 		return "a stencil"
 	if m.depth_test != BaseMaterial3D.DEPTH_TEST_DEFAULT:
 		return "an inverted depth test"
-	if m.alpha_antialiasing_mode != BaseMaterial3D.ALPHA_ANTIALIASING_OFF \
-			and m.transparency in [BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR, BaseMaterial3D.TRANSPARENCY_ALPHA_HASH]:
-		return "antialiased holes"
 	return ""
 
 
@@ -159,6 +165,10 @@ static func code(k: Kind, added: Array[Lines] = []) -> String:
 		modes += ", vertex_lighting"
 	if k.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA_DEPTH_PRE_PASS:
 		modes += ", depth_prepass_alpha"
+	if k.hole_edges != BaseMaterial3D.ALPHA_ANTIALIASING_OFF:
+		modes += ", " + HOLE_EDGES[k.hole_edges]
+	if k.skin:
+		modes += ", sss_mode_skin"
 	out.append("shader_type spatial;\nrender_mode %s;\n" % modes)
 
 	out.append("""
@@ -185,6 +195,18 @@ uniform float metallic : hint_range(0.0, 1.0, 0.01);
 		out.append("uniform float alpha_scissor_threshold : hint_range(0.0, 1.0, 0.001);\n")
 	elif k.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA_HASH:
 		out.append("uniform float alpha_hash_scale : hint_range(0.0, 2.0, 0.01);\n")
+	if k.hole_edges != BaseMaterial3D.ALPHA_ANTIALIASING_OFF:
+		out.append("uniform float alpha_antialiasing_edge : hint_range(0.0, 1.0, 0.01);\nuniform ivec2 albedo_texture_size;\n")
+	if k.scattering:
+		out.append("""uniform float subsurface_scattering_strength : hint_range(0.0, 1.0, 0.01);
+uniform sampler2D texture_subsurface_scattering : hint_default_white, %s;
+""" % sampling)
+	if k.transmittance:
+		out.append("""uniform vec4 transmittance_color : source_color;
+uniform float transmittance_depth : hint_range(0.001, 8.0, 0.001);
+uniform sampler2D texture_subsurface_transmittance : hint_default_white, %s;
+uniform float transmittance_boost : hint_range(0.0, 1.0, 0.01);
+""" % sampling)
 	if k.emission:
 		out.append("""uniform sampler2D texture_emission : source_color, hint_default_black, %s;
 uniform vec4 emission : source_color;
@@ -254,6 +276,8 @@ void fragment() {
 		out.append("	ALPHA_SCISSOR_THRESHOLD = alpha_scissor_threshold;\n")
 	elif k.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA_HASH:
 		out.append("	ALPHA_HASH_SCALE = alpha_hash_scale;\n")
+	if k.hole_edges != BaseMaterial3D.ALPHA_ANTIALIASING_OFF:
+		out.append("	ALPHA_ANTIALIASING_EDGE = alpha_antialiasing_edge;\n	ALPHA_TEXTURE_COORDINATE = UV * vec2(albedo_texture_size);\n")
 	if k.distance_fade == BaseMaterial3D.DISTANCE_FADE_PIXEL_ALPHA:
 		out.append("	ALPHA *= clamp(smoothstep(distance_fade_min, distance_fade_max, length(VERTEX)), 0.0, 1.0);\n")
 	elif k.distance_fade != BaseMaterial3D.DISTANCE_FADE_DISABLED:
@@ -276,6 +300,13 @@ void fragment() {
 	if k.occlusion:
 		out.append("	AO = %s;\n	AO_LIGHT_AFFECT = ao_light_affect;\n" % ("orm_tex.r" if k.orm
 				else "dot(texture(texture_ambient_occlusion, %s), ao_texture_channel)" % ("UV2" if k.occlusion_uv2 else "UV")))
+	if k.scattering:
+		out.append("	SSS_STRENGTH = subsurface_scattering_strength * texture(texture_subsurface_scattering, UV).r;\n")
+	if k.transmittance:
+		out.append("""	SSS_TRANSMITTANCE_COLOR = transmittance_color * texture(texture_subsurface_transmittance, UV);
+	SSS_TRANSMITTANCE_DEPTH = transmittance_depth;
+	SSS_TRANSMITTANCE_BOOST = transmittance_boost;
+""")
 	if k.backlight:
 		out.append("	BACKLIGHT = backlight.rgb + texture(texture_backlight, UV).rgb;\n")
 	for lines in added:

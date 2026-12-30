@@ -90,7 +90,7 @@ godot --headless --path . --script res://tests/test_tileset_changes.gd  # change
 godot --headless --path . --script res://tests/test_globe_maths.gd  # latitude, longitude and height, also at the poles
 godot --headless --path . --script res://tests/test_shadow_stand_in.gd  # simple trees cast the shadows of detailed ones
 godot --path . --audio-driver Dummy --resolution 320x320 --script res://tests/test_plant_wind.gd    # trees and crops in the wind
-godot --path . --audio-driver Dummy --resolution 480x480 --script res://tests/test_surface_shader.gd  # the tiles' shader draws like Godot's: run it after a new Godot version
+godot --path . --audio-driver Dummy --resolution 480x480 --script res://tests/test_surface_shader.gd  # (also with "-- 0/1 msaa") the tiles' shader draws like Godot's: run it after a new Godot version
 godot --headless --path . --script res://tests/test_eye_adaptation.gd  # brightness does not flicker with slow frames
 godot --path . res://scenes/multiview_demo.tscn                     # multi-view demo
 ```

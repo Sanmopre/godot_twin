@@ -4,6 +4,7 @@ extends SceneTree
 ##
 ##   xvfb-run -a godot --path test_project --resolution 480x480 --script res://tests/test_surface_shader.gd
 ##
+## With "msaa" after that, or alone after "0/1", with four samples per pixel: only then holes have soft edges.
 ## Without a graphics card every material takes seconds to compile: "-- 0/4" to "-- 3/4" do a quarter each, side by side.
 
 const SurfaceShader := preload("res://addons/cesium_godot/atmosphere/surface_shader.gd")
@@ -41,6 +42,7 @@ func _run() -> void:
 		quit(1)
 		return
 	root.size = Vector2i(480, 480)
+	root.msaa_3d = Viewport.MSAA_4X if OS.get_cmdline_user_args().has("msaa") else Viewport.MSAA_DISABLED # (soft edges of holes)
 	var part := OS.get_cmdline_user_args()[0].split("/") if not OS.get_cmdline_user_args().is_empty() else PackedStringArray(["0", "1"])
 	await _test_same(int(part[0]), int(part[1]))
 	if int(part[0]) == 0:
@@ -82,6 +84,12 @@ func _variants() -> Dictionary:
 		"no ambient": {"disable_ambient_light": true}, "no shadows on it": {"disable_receive_shadows": true},
 		"over all": {"no_depth_test": true}, "grown": {"grow": true, "grow_amount": 0.1},
 		"rim": {"rim_enabled": true, "rim": 0.8, "rim_tint": 0.3}, "clearcoat": {"clearcoat_enabled": true, "clearcoat": 1.0, "clearcoat_roughness": 0.1},
+		"holes with soft edges": {"transparency": S.TRANSPARENCY_ALPHA_SCISSOR, "alpha_antialiasing_mode": S.ALPHA_ANTIALIASING_ALPHA_TO_COVERAGE},
+		"hash with soft edges": {"transparency": S.TRANSPARENCY_ALPHA_HASH, "alpha_antialiasing_mode": S.ALPHA_ANTIALIASING_ALPHA_TO_COVERAGE_AND_TO_ONE, "alpha_antialiasing_edge": 0.5},
+		"wax": {"subsurf_scatter_enabled": true, "subsurf_scatter_strength": 0.8, "metallic": 0.0},
+		"skin": {"subsurf_scatter_enabled": true, "subsurf_scatter_strength": 0.5, "subsurf_scatter_skin_mode": true, "metallic": 0.0},
+		"light through it": {"subsurf_scatter_enabled": true, "subsurf_scatter_strength": 0.5, "subsurf_scatter_transmittance_enabled": true,
+			"subsurf_scatter_transmittance_color": Color(1, 0.3, 0.2), "subsurf_scatter_transmittance_boost": 0.5, "metallic": 0.0},
 		"picture is sRGB": {"albedo_texture_force_srgb": true},
 		"in one picture": {"orm": true}, "in one picture, normal map": {"orm": true, "normal_enabled": true, "ao_enabled": true},
 	}
