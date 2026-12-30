@@ -1,6 +1,6 @@
 class_name TileMaterials
 extends Node
-## Adds code to the shaders of the tiles' materials, for the nodes that ask for it (BouncedLight, GroundWeather).
+## Adds code to the shaders of the tiles' materials, for the nodes that ask for it (BouncedLight, GroundWeather, PlantWind).
 ##
 ## The materials of the tiles stay StandardMaterial3D; only the shader behind them gets a few lines more. There is one
 ## of these nodes per tileset (or one for the whole scene), shared by its users: a material has a single shader, so what
@@ -121,10 +121,12 @@ func _add_materials(node: GeometryInstance3D) -> void:
 			add_material((node as MeshInstance3D).get_surface_override_material(s))
 
 
-## `material` gets the users' code (a lit StandardMaterial3D; others are left as they are).
+## `material` gets the users' code (a lit StandardMaterial3D or a plant's; others are left as they are).
 func add_material(material: Material) -> void:
 	var m := material as BaseMaterial3D
-	if m == null or _materials.has(m.get_instance_id()) or m.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED:
+	# (what only casts the shadows of plants is unlit, and moves)
+	if m == null or _materials.has(m.get_instance_id()) \
+			or (m.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED and not m.has_meta(&"plant")):
 		return
 	var entry := {"ref": weakref(m), "own": RID(), "state": -1}
 	_materials[m.get_instance_id()] = entry
