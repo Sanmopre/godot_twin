@@ -1,16 +1,14 @@
 class_name GeoFlyCamera
 extends GeoCamera
-## Test-project camera: the addon's GeoCamera (floating origin, free-fly controls,
-## time keys) plus a HUD and command-line options for automated runs.
+## Test-project camera: the addon's GeoCamera (floating origin, free-fly controls) plus a HUD and
+## command-line options for automated runs.
 ##
 ## Command-line options (after `--`):
 ##   --lat=43.26 --lon=-2.93 --height=1500 --heading=0 --pitch=-30
 ##   --screenshot=user://shot.png --screenshot-after=20   (save a frame and quit)
 ##   --fly=<m/s>   move forward automatically (exercises origin shifting)
-##   --turn=<deg/s>   turn (heading) automatically (exercises cloud reprojection)
-##   --time=2026-06-21T19:30:00 --time-scale=600   (read by CelestialClock)
+##   --turn=<deg/s>   turn (heading) automatically
 ##   --no-vsync    uncapped frame rate (performance checks)
-##   --ap=0..1     aerial perspective strength (0 = off)
 
 var _screenshot_path := ""
 var _screenshot_after := -1.0
@@ -18,7 +16,6 @@ var _auto_fly_speed := 0.0
 var _auto_turn_speed := 0.0
 var _elapsed := 0.0
 var _hud: Label
-var _ap_strength := -1.0
 
 
 func _ready() -> void:
@@ -44,7 +41,6 @@ func _parse_cmdline() -> void:
 			"screenshot-after": _screenshot_after = parts[1].to_float()
 			"fly": _auto_fly_speed = parts[1].to_float()
 			"turn": _auto_turn_speed = parts[1].to_float()
-			"ap": _ap_strength = parts[1].to_float()
 	if "--no-vsync" in OS.get_cmdline_user_args():
 		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
 
@@ -55,10 +51,6 @@ func _process(delta: float) -> void:
 		move_local(Vector3(0.0, 0.0, _auto_fly_speed * delta))
 	if _auto_turn_speed != 0.0:
 		heading = fposmod(heading + _auto_turn_speed * delta, 360.0)
-	if _ap_strength >= 0.0:
-		var atmosphere := get_tree().get_first_node_in_group(&"atmosphere")
-		if atmosphere != null:
-			atmosphere.set("aerial_perspective_strength", _ap_strength)
 	super._process(delta)
 	_update_hud()
 	if _screenshot_after >= 0.0 and _elapsed >= _screenshot_after:
@@ -104,15 +96,7 @@ func _update_hud() -> void:
 					visible_tiles += 1
 	var text := "lat %.5f  lon %.5f  h %.0f m  heading %.0f  pitch %.0f\nspeed x%.2f  tiles %d visible / %d  fps %d\nRMB look, WASD move, Q/E down/up, Shift fast, wheel speed" % [
 		latitude, longitude, height, heading, pitch, speed_factor, visible_tiles, tiles, Engine.get_frames_per_second()]
-	var clock := get_tree().get_first_node_in_group(&"celestial_clock") as CelestialClock
-	var lights := get_tree().get_first_node_in_group(&"celestial_lights") as CelestialLights
-	if clock != null and lights != null:
-		text += "\n%s  x%.0f   sun az %.1f el %.1f   moon az %.1f el %.1f  lit %.0f%%\nPgUp/PgDn +-1 h, Home time-lapse" % [
-			clock.get_utc_string(), clock.time_scale,
-			lights.sun_azimuth_elevation.x, lights.sun_azimuth_elevation.y,
-			lights.moon_azimuth_elevation.x, lights.moon_azimuth_elevation.y,
-			100.0 * float(lights.moon_phase.get("illuminated_fraction", 0.0))]
-	# Performance: where the frame goes (see performance.md)
+	# Performance: where the frame goes
 	var vp := get_viewport().get_viewport_rid()
 	text += "\nframe %.1f ms  gpu %.1f ms  cpu render %.1f ms  draws %d  objects %d" % [
 		1000.0 / maxf(Engine.get_frames_per_second(), 1.0),
@@ -126,12 +110,6 @@ func _update_hud() -> void:
 			text += "\ntileset: view %.1f  load %.1f  nodes %.1f  origin %.1f ms  created %d  queue %d" % [
 				st.view_ms, st.load_ms, st.nodes_ms, st.origin_ms, st.tiles_created, st.load_queue]
 			break
-	var atmosphere := get_tree().get_first_node_in_group(&"atmosphere") as Atmosphere
-	if atmosphere != null and atmosphere.is_active():
-		# EV100 of the scene: log2(E / 2.5) for an incident-light meter
-		text += "\nilluminance %s lux  EV100 %.1f" % [
-			String.num(atmosphere.scene_illuminance_lux, 4 if atmosphere.scene_illuminance_lux < 1.0 else 0),
-			log(maxf(atmosphere.scene_illuminance_lux, 1e-9) / 2.5) / log(2.0)]
 	_hud.text = text
 
 

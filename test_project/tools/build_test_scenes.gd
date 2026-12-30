@@ -39,8 +39,7 @@ func _build_geo_scene(path: String, url: String) -> bool:
 	var environment := Environment.new()
 	environment.background_mode = Environment.BG_SKY
 	var sky := Sky.new()
-	# Placeholder until the atmosphere sky shader (atmosphere.md phase C). The engine
-	# frame is local East-Up-South, so Godot's Y-up skies are level.
+	# The engine frame is local East-Up-South, so Godot's Y-up skies are level.
 	sky.sky_material = PhysicalSkyMaterial.new()
 	environment.sky = sky
 	environment.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
@@ -54,19 +53,6 @@ func _build_geo_scene(path: String, url: String) -> bool:
 	sun.shadow_enabled = false
 	_add(root, sun, root)
 
-	var moon := DirectionalLight3D.new()
-	moon.name = "Moon"
-	moon.shadow_enabled = false
-	moon.light_color = Color(0.75, 0.82, 1.0)
-	# The sky draws its own moon; the light only lights the ground
-	moon.sky_mode = DirectionalLight3D.SKY_MODE_LIGHT_ONLY
-	_add(root, moon, root)
-
-	var clock := CelestialClock.new()
-	clock.name = "CelestialClock"
-	clock.read_command_line = true
-	_add(root, clock, root)
-
 	var georef = ClassDB.instantiate("CesiumGeoreference")
 	georef.name = "CesiumGeoreference"
 	georef.origin_type = 0 # Cartographic origin; the camera script moves it
@@ -78,37 +64,10 @@ func _build_geo_scene(path: String, url: String) -> bool:
 	tileset.url = url
 	tileset.maximum_screen_space_error = 16.0
 	tileset.create_physics_meshes = false
-	# CDB terrain is KHR_materials_unlit without normals: light it for the day/night cycle
+	# CDB terrain is KHR_materials_unlit without normals: light it by the sun
 	tileset.ignore_khr_materials_unlit = true
 	tileset.generate_missing_normals_smooth = true
-	# Surfaces whose glTF material has extras.water (the water layer) get the water shader
-	tileset.water_material = load("res://addons/cesium_godot/water/realistic_water_material.tres")
 	_add(georef, tileset, root)
-
-	var lights := CelestialLights.new()
-	lights.name = "CelestialLights"
-	lights.clock = clock
-	lights.georeference = georef
-	lights.sun_light = sun
-	lights.moon_light = moon
-	_add(root, lights, root)
-
-	# Physically based sky (replaces the PhysicalSkyMaterial at runtime; needs Forward+/Mobile)
-	var atmosphere := Atmosphere.new()
-	atmosphere.name = "Atmosphere"
-	atmosphere.parameters = AtmosphereParameters.new()
-	atmosphere.celestial_lights = lights
-	atmosphere.world_environment = env
-	_add(root, atmosphere, root)
-	lights.atmosphere = atmosphere
-
-	# Volumetric clouds (atmosphere.md phase G), composited after the aerial perspective
-	var clouds := VolumetricClouds.new()
-	clouds.name = "VolumetricClouds"
-	clouds.atmosphere = atmosphere
-	clouds.georeference = georef
-	clouds.clock = clock
-	_add(root, clouds, root)
 
 	var cam := Camera3D.new()
 	cam.name = "GeoFlyCamera"
@@ -117,6 +76,7 @@ func _build_geo_scene(path: String, url: String) -> bool:
 	cam.set("georeference", georef)
 	var tilesets: Array[Cesium3DTileset] = [tileset]
 	cam.set("tilesets", tilesets)
+	cam.set("fallback_sun_light", sun) # aimed as the camera moves
 	return _save(root, path)
 
 

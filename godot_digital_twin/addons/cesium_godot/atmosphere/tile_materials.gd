@@ -1,6 +1,7 @@
 class_name TileMaterials
 extends Node
-## Adds code to the shaders of the tiles' materials, for the nodes that ask for it (BouncedLight, GroundWeather, PlantWind).
+## Adds code to the shaders of the tiles' materials, for the nodes that ask for it (in Iris: bounced light, wet ground,
+## plants in the wind).
 ##
 ## The materials of the tiles stay StandardMaterial3D; only the shader behind them is replaced by one of the same look
 ## (surface_shader.gd) with a few lines more. There is one of these nodes per tileset (or one for the whole scene), shared by

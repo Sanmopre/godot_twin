@@ -5,6 +5,7 @@ extends SceneTree
 ##   * middle click resets the zoom; mouse look turns slower when zoomed in;
 ##   * the sun's shadow range follows the zoom, takes a value set by someone else as its new
 ##     base, and is restored when the camera stops being current;
+##   * the time keys turn the clock of the scene;
 ##   * with the GDExtension loaded, the camera still drives a georeference and tileset while zoomed.
 ##
 ## Usage (exit code 0 = pass, 1 = fail):
@@ -15,6 +16,15 @@ const LAT := 39.7392
 const LON := -104.9903
 
 var _failures: Array[String] = []
+
+
+## The clock of a scene, as the time keys know it.
+class Clock extends Node:
+	var hours := 0.0
+	var time_scale := 1.0
+
+	func add_hours(h: float) -> void:
+		hours += h
 
 
 func _initialize() -> void:
@@ -136,6 +146,19 @@ func run() -> void:
 	await _frames(60)
 	check(tileset.get_frame_stats().get("tiles_rendered", 0) > 0, "tiles render at zoom 8")
 
+	print("[zoom] time keys")
+	_key(KEY_PAGEUP) # no clock: nothing happens
+	var clock := Clock.new()
+	clock.add_to_group(&"celestial_clock")
+	scene.add_child(clock)
+	for key: Key in [KEY_PAGEUP, KEY_PAGEUP, KEY_PAGEDOWN]:
+		_key(key)
+	check(clock.hours == 1.0, "PgUp and PgDn turn the clock by an hour (%+.0f)" % clock.hours)
+	_key(KEY_HOME)
+	check(clock.time_scale == 1800.0, "Home starts the time-lapse")
+	_key(KEY_HOME)
+	check(clock.time_scale == 1.0, "Home again ends it")
+
 	cam.queue_free()
 	await _frames(2)
 	if _failures.is_empty():
@@ -144,6 +167,13 @@ func run() -> void:
 	else:
 		print("[zoom] FAIL: ", _failures)
 		quit(1)
+
+
+func _key(key: Key) -> void:
+	var e := InputEventKey.new()
+	e.keycode = key
+	e.pressed = true
+	root.push_input(e)
 
 
 func _button_down(button: MouseButton) -> InputEventMouseButton:
