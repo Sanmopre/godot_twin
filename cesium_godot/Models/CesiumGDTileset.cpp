@@ -20,6 +20,7 @@
 #include <thread>
 #include <cstdint>
 #include <type_traits>
+#include <unordered_set>
 #include "Models/CesiumGlobe.h"
 
 #include "Cesium3DTilesSelection/Tile.h"
@@ -850,6 +851,9 @@ void Cesium3DTileset::select_tiles(const std::vector<Cesium3DTilesSelection::Vie
 	this->m_frameStats.viewMs = ms_since(start);
 	start = std::chrono::steady_clock::now();
 	this->m_pendingStats = FrameStats();
+	// The limit is meant for what is held, not for what shared pictures would take if every tile had its own
+	this->m_activeTileset->getOptions().maximumCachedBytes =
+			this->m_tilesetConfig->options.maximumCachedBytes + this->m_renderResources->bytes_counted_twice();
 	this->m_activeTileset->loadTiles();
 	this->m_frameStats.loadMs = ms_since(start);
 	this->m_frameStats.tilesCreated = this->m_pendingStats.tilesCreated;
@@ -986,6 +990,39 @@ Dictionary Cesium3DTileset::get_frame_stats() const {
 	stats["tile_nodes"] = this->get_child_count();
 	stats["tiles_fading"] = static_cast<int64_t>(this->m_fader.count());
 	return stats;
+}
+
+Dictionary Cesium3DTileset::get_memory_stats() const {
+	Dictionary result;
+	if (this->m_activeTileset == nullptr) {
+		return result;
+	}
+	int64_t tiles = 0, buffers = 0, images = 0, rays = 0;
+	std::unordered_set<const CesiumGltf::ImageAsset*> seen; // tiles share pictures
+	this->m_activeTileset->forEachLoadedTile([&](const Cesium3DTilesSelection::Tile& tile) {
+		const Cesium3DTilesSelection::TileRenderContent* content = tile.getContent().getRenderContent();
+		if (content == nullptr) {
+			return;
+		}
+		++tiles;
+		for (const CesiumGltf::Buffer& buffer : content->getModel().buffers) {
+			buffers += static_cast<int64_t>(buffer.cesium.data.capacity());
+		}
+		for (const CesiumGltf::Image& image : content->getModel().images) {
+			if (image.pAsset != nullptr && seen.insert(image.pAsset.get()).second) {
+				images += static_cast<int64_t>(image.pAsset->pixelData.capacity());
+			}
+		}
+		if (const Cesium3DTile* node = node_of(tile)) {
+			rays += node->get_ray_data() != nullptr ? node->get_ray_data()->get_memory_bytes() : 0;
+		}
+	});
+	result["tiles"] = tiles;
+	result["gltf_buffer_bytes"] = buffers;
+	result["gltf_image_bytes"] = images;
+	result["ray_bytes"] = rays;
+	result["counted_bytes"] = this->m_activeTileset->getTotalDataBytes() - this->m_renderResources->bytes_counted_twice();
+	return result;
 }
 
 Dictionary Cesium3DTileset::get_stream_stats() const {
@@ -1386,6 +1423,7 @@ void Cesium3DTileset::_bind_methods()
 	ClassDB::bind_method(D_METHOD("update_tileset", "camera_transform"), &Cesium3DTileset::update_tileset);
 	ClassDB::bind_method(D_METHOD("update_tileset_views", "cameras"), &Cesium3DTileset::update_tileset_views);
 	ClassDB::bind_method(D_METHOD("get_frame_stats"), &Cesium3DTileset::get_frame_stats);
+	ClassDB::bind_method(D_METHOD("get_memory_stats"), &Cesium3DTileset::get_memory_stats);
 	ClassDB::bind_method(D_METHOD("get_stream_stats"), &Cesium3DTileset::get_stream_stats);
 	ClassDB::bind_method(D_METHOD("set_debug_bounding_volumes_func", "onTileDrawn"), &Cesium3DTileset::set_debug_boundig_volumes_func);
 	ClassDB::bind_method(D_METHOD("get_shown_tiles"), &Cesium3DTileset::get_shown_tiles);

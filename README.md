@@ -152,7 +152,12 @@ Code that works on the tiles does not have to search the scene for them:
 | `Cesium3DTile.get_drawn_nodes()` | The meshes and instance batches a tile draws |
 
 `TileNodes.follow(self, tileset, callable)` calls back with every drawn node, those already there included, also of the tilesets that
-stand in for damaged buildings. To add something to the tiles' own materials, use **TileMaterials** (`atmosphere/tile_materials.gd`):
+stand in for damaged buildings.
+
+Tiles out of view stay in memory for when they come back, up to `maximum_cached_megabytes` of glTF data; a picture that tiles share
+counts once. `get_memory_stats()` says how much there is.
+
+To add something to the tiles' own materials, use **TileMaterials** (`atmosphere/tile_materials.gd`):
 every user gives lines of shader code, and it joins those of all of them in one shader per kind of material
 (`atmosphere/surface_shader.gd`, written to draw exactly like Godot's `StandardMaterial3D`; `test_surface_shader.gd` compares them).
 

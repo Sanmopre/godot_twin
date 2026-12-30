@@ -16,7 +16,8 @@ static func ground(folder: String, across: int, lift := 0.0) -> String:
 	var classes := Image.create(48, 48, false, Image.FORMAT_L8)
 	classes.fill(Color8(GRASS, GRASS, GRASS))
 	classes.fill_rect(Rect2i(0, 0, 16, 48), Color8(SAND, SAND, SAND))
-	var picture := "data:image/png;base64," + Marshalls.raw_to_base64(classes.save_png_to_buffer())
+	var picture := "classes.png" # one file for all tiles
+	classes.save_png(folder.path_join(picture))
 	var children := []
 	var half := across * SIDE * 0.5
 	for j in across:

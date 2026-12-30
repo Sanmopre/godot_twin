@@ -124,6 +124,17 @@ void* GodotPrepareRenderResources::prepareInMainThread(Tile& tile, void* pLoadTh
 		return nullptr;
 	}
 	resources->nodeId = instance->get_instance_id();
+	if (pRenderContent != nullptr) {
+		for (const CesiumGltf::Image& image : pRenderContent->getModel().images) {
+			if (image.pAsset != nullptr) {
+				const int64_t bytes = image.pAsset->getSizeBytes();
+				resources->pictures.emplace_back(image.pAsset.get(), bytes);
+				if (this->m_pictureUsers[image.pAsset.get()]++ > 0) {
+					this->m_bytesCountedTwice += bytes;
+				}
+			}
+		}
+	}
 	return resources.release();
 }
 
@@ -257,6 +268,14 @@ void GodotPrepareRenderResources::free(Tile& tile, void* pLoadThreadResult, void
 		auto* resources = static_cast<TileRenderResources*>(pMainThreadResult);
 		for (const std::string& key : resources->cacheKeys) {
 			this->m_cache.release(key);
+		}
+		for (const auto& [picture, bytes] : resources->pictures) {
+			auto users = this->m_pictureUsers.find(picture);
+			if (--users->second > 0) {
+				this->m_bytesCountedTwice -= bytes;
+			} else {
+				this->m_pictureUsers.erase(users);
+			}
 		}
 		delete resources;
 	}

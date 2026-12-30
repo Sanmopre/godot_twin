@@ -49,6 +49,9 @@ func _run() -> void:
 	_check_signals("first tileset")
 	_check(_tileset.is_initial_loading_finished(), "loading is finished")
 	_check(absf(_height() - _expected(0.0)) < 0.02, "a ray finds its ground: %.2f" % _height())
+	var memory := _tileset.get_memory_stats()
+	_check(memory.tiles == ACROSS * ACROSS and memory.gltf_image_bytes > 0 and absi(memory.counted_bytes - memory.gltf_buffer_bytes - memory.gltf_image_bytes) < 1000,
+			"a picture that tiles share counts once for the limit of memory: %s" % memory)
 	await _test_rays()
 
 	var revision := _tileset.get_tiles_revision()

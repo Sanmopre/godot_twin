@@ -8,6 +8,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 class Cesium3DTileset;
@@ -21,6 +23,8 @@ struct TileRenderResources {
 	uint64_t nodeId = 0;
 	/// Shared textures, materials and prototype meshes this tile uses (released in free()).
 	std::vector<std::string> cacheKeys;
+	/// The pictures of its glTF model with their sizes, as cesium-native counts them for this tile.
+	std::vector<std::pair<const CesiumGltf::ImageAsset*, int64_t>> pictures;
 };
 
 class GodotPrepareRenderResources final : public Cesium3DTilesSelection::IPrepareRendererResources {
@@ -111,6 +115,9 @@ public:
 	/// node. Returns the new node, not in the tree yet; the old one is left to the caller.
 	Cesium3DTile* replace_node(TileRenderResources& resources, std::unique_ptr<TileBuildData> data, const CesiumGltf::Model* model);
 
+	/// How much more cesium-native counts than is held: it counts a picture again for every loaded tile that uses it.
+	int64_t bytes_counted_twice() const { return m_bytesCountedTwice; }
+
 private:
 	/// The node of a tile, whose shared resources are added to `keys`; null when it has nothing to show.
 	Cesium3DTile* create_node(TileBuildData& data, std::vector<std::string>& keys, const CesiumGltf::Model* model);
@@ -122,6 +129,9 @@ private:
 	/// tileset (which owns this object), so free() can always release into it.
 	TileResourceCache m_cache;
 	mutable TileDetailCache m_details;
+	/// Main thread: how many loaded tiles use a picture.
+	std::unordered_map<const CesiumGltf::ImageAsset*, int64_t> m_pictureUsers;
+	int64_t m_bytesCountedTwice = 0;
 };
 
 #endif // !GODOT_PREPARE_RENDER_RESOURCES_H

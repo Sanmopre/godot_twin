@@ -110,6 +110,10 @@ public:
 	/// Downloads and cache of a tileset from the web; empty for a local one.
 	Dictionary get_stream_stats() const;
 
+	/// @brief What the loaded tiles (shown or kept for later) hold in main memory: tiles, gltf_buffer_bytes, gltf_image_bytes
+	/// (each picture once), ray_bytes, and counted_bytes, what maximum_cached_megabytes is compared with. Godot's own memory and that of the graphics card are not in it.
+	Dictionary get_memory_stats() const;
+
 	void set_generate_missing_normals_smooth(bool shouldGenerate);
 
 	bool get_generate_missing_normals_smooth() const;
