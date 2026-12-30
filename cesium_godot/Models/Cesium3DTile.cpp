@@ -24,20 +24,6 @@ void Cesium3DTile::_ready() {
 	// Override to delete behavior
 }
 
-void Cesium3DTile::generate_tile_collision() {
-	Ref<ConcavePolygonShape3D> shape = this->create_trimesh_shape_inverse_winding();
-	if (shape.is_valid()) {
-		this->generate_tile_collision_from_faces(shape->get_faces());
-	}
-}
-
-void Cesium3DTile::generate_tile_collision_from_faces(const PackedVector3Array& faces) {
-	if (faces.is_empty()) {
-		return; // nothing to collide with (no mesh, or no triangles)
-	}
-	this->add_collision_faces(faces);
-}
-
 void Cesium3DTile::add_collision_faces(const PackedVector3Array& faces) {
 	if (faces.is_empty()) {
 		return;
@@ -109,45 +95,6 @@ void Cesium3DTile::add_metadata(const CesiumGltf::Model* model, const CesiumGltf
 	}
 }
 
-Ref<ConcavePolygonShape3D> Cesium3DTile::create_trimesh_shape_inverse_winding()  {
-	// Tiles with only instanced content have no mesh
-	if (this->get_mesh().is_null()) {
-		return Ref<ConcavePolygonShape3D>();
-	}
-	const auto& faces = this->get_mesh()->get_faces();
-	if (faces.size() == 0) {
-		return Ref<ConcavePolygonShape3D>();
-	}
-
-	PackedVector3Array facePoints;
-	facePoints.resize(faces.size());
-
-	for (int i = 0; i < facePoints.size(); i += 3) {
-		// Let's reverse it
-		facePoints[i]     = faces[i + 2];
-		facePoints[i + 1] = faces[i + 1];
-		facePoints[i + 2] = faces[i];
-	}
-
-	Ref<ConcavePolygonShape3D> shape = memnew(ConcavePolygonShape3D);
-	shape->set_faces(facePoints);
-	return shape;
-}
-
-Node* Cesium3DTile::create_collision_node_custom_trimesh() {
-	Ref<ConcavePolygonShape3D> shape = this->create_trimesh_shape_inverse_winding();
-	if (shape.is_null()) {
-		return nullptr;
-	}
-	
-	StaticBody3D* staticBody = memnew(StaticBody3D);
-	CollisionShape3D* collisionShape = memnew(CollisionShape3D);
-
-	collisionShape->set_shape(shape);
-	staticBody->add_child(collisionShape, true);
-	return staticBody;
-}
-
 const Dictionary& Cesium3DTile::get_metadata_table(int32_t index) const {
 	return this->m_metadata.get_table(index);
 }
@@ -189,11 +136,25 @@ TypedArray<MultiMeshInstance3D> Cesium3DTile::get_instanced_batches() const {
 	return result;
 }
 
+TypedArray<GeometryInstance3D> Cesium3DTile::get_drawn_nodes() const {
+	TypedArray<GeometryInstance3D> result;
+	if (this->get_mesh().is_valid()) {
+		result.push_back(this);
+	}
+	for (int32_t i = 0; i < this->get_child_count(); ++i) {
+		if (MeshInstance3D* extra = Object::cast_to<MeshInstance3D>(this->get_child(i))) {
+			result.push_back(extra);
+		}
+	}
+	result.append_array(this->get_instanced_batches());
+	return result;
+}
+
 void Cesium3DTile::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_metadata_table", "index"), &Cesium3DTile::get_metadata_table);
     ClassDB::bind_method(D_METHOD("get_table_count"), &Cesium3DTile::get_table_count);
-    ClassDB::bind_method(D_METHOD("generate_tile_collision"), &Cesium3DTile::generate_tile_collision);
 	ClassDB::bind_method(D_METHOD("get_structural_metadata"), &Cesium3DTile::get_structural_metadata);
 	ClassDB::bind_method(D_METHOD("get_instanced_batches"), &Cesium3DTile::get_instanced_batches);
+	ClassDB::bind_method(D_METHOD("get_drawn_nodes"), &Cesium3DTile::get_drawn_nodes);
 	ClassDB::bind_method(D_METHOD("get_ray_faces"), &Cesium3DTile::get_ray_faces);
 }

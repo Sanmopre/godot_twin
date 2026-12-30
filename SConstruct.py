@@ -5,8 +5,8 @@ import CesiumBuildUtils as cesium_build_utils
 
 LIB_NAME = "GodotDigitalTwin"
 
-# Glob source files
-sources = Glob("cesium_auxiliars/*.cpp")
+# cesium_godot/SCsub fills it
+sources = []
 
 
 def add_source_files(self, p_sources):
@@ -44,7 +44,7 @@ if (os.name == cesium_build_utils.OS_LINUX):
 env.__class__.add_source_files = add_source_files
 
 # Append include paths
-env.Append(CPPPATH=["testSrc/", "cesium_godot/", "cesium_auxiliars/"])
+env.Append(CPPPATH=["cesium_godot/"])
 
 # Run the SCsub that is under cesium_godot/
 SConscript("cesium_godot/SCsub", exports="env")

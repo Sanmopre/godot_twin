@@ -17,6 +17,7 @@ extends Node
 ## stores are worked out.
 
 const Shaders := preload("ground_weather_shaders.gd")
+const SurfaceShader := preload("surface_shader.gd")
 const MapEffect := preload("ground_weather_map.gd")
 
 ## Precipitation (mm of water an hour) at full intensity: heavy.
@@ -118,9 +119,7 @@ func _ready() -> void:
 	_make_camera()
 	RenderingServer.call_on_render_thread(_create_gpu_resources)
 	RenderingServer.force_sync()
-	get_tree().node_added.connect(_on_node_added)
-	for n in (tileset if tileset != null else get_tree().root).find_children("*", "GeometryInstance3D", true, false):
-		_on_node_added(n)
+	TileNodes.follow(self, tileset, _show_from_above)
 	_tile_materials = TileMaterials.share(self, tileset, 0)
 
 
@@ -293,8 +292,8 @@ func material_key(m: BaseMaterial3D) -> String:
 			and not str(m.get_meta(&"surface_material", "")) in ["glass", "light", "water", "plastic_film"] else ""
 
 
-func patch_material_code(code: String, key: String) -> String:
-	return Shaders.with_weather(code, key == "picture")
+func material_lines(kind: SurfaceShader.Kind, key: String) -> SurfaceShader.Lines:
+	return Shaders.lines(kind, key == "picture") if kind.is_lit() else null
 
 
 func material_patched(m: BaseMaterial3D) -> void:
@@ -308,11 +307,9 @@ func material_patched(m: BaseMaterial3D) -> void:
 # --- The map of what is under the open sky --------------------------------------------------
 
 ## The camera of the map sees the tiles only.
-func _on_node_added(node: Node) -> void:
-	if (node is MeshInstance3D or node is MultiMeshInstance3D) and (tileset == null or TileBuildings.is_part_of(tileset, node)):
-		var visual := node as VisualInstance3D
-		if visual.layers & 1:
-			visual.layers |= Shaders.MAP_LAYER
+func _show_from_above(node: GeometryInstance3D) -> void:
+	if node.layers & 1:
+		node.layers |= Shaders.MAP_LAYER
 
 
 func _make_camera() -> void:

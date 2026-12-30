@@ -3,12 +3,8 @@
 #include "CesiumGeometry/Transforms.h"
 #include <limits>
 #include <vector>
-#include "CesiumGeometry/BoundingCylinderRegion.h"
 #include "CesiumGeometry/BoundingSphere.h"
 #include "CesiumGeometry/OrientedBoundingBox.h"
-#include "CesiumGeospatial/BoundingRegion.h"
-#include "CesiumGeospatial/BoundingRegionWithLooseFittingHeights.h"
-#include "CesiumGeospatial/S2CellBoundingVolume.h"
 #include "CesiumUtility/IntrusivePointer.h"
 #include "Models/GeoreferencedNode.h"
 #include "glm/ext/matrix_double4x4.hpp"
@@ -20,11 +16,12 @@
 #include "godot_cpp/variant/quaternion.hpp"
 #include "godot_cpp/variant/transform3d.hpp"
 #include <chrono>
+#include <iterator>
+#include <thread>
 #include <cstdint>
 #include <type_traits>
 #include "Models/CesiumGlobe.h"
 
-#include "missing_functions.hpp"
 #include "Cesium3DTilesSelection/Tile.h"
 #include "Cesium3DTilesSelection/TileContent.h"
 #include "CesiumGDTileset.h"
@@ -34,6 +31,7 @@
 #include <godot_cpp/classes/standard_material3d.hpp>
 #include <godot_cpp/classes/shader_material.hpp>
 #include "../CesiumGDModelLoader.h"
+#include "../Loader/TileLights.h"
 #include <algorithm>
 
 #if defined(CESIUM_GD_EXT)
@@ -77,15 +75,13 @@ using namespace godot;
 #include "CesiumAsync/GunzipAssetAccessor.h"
 
 
-static int32_t tileCount = 0;
-
 namespace {
 double ms_since(std::chrono::steady_clock::time_point start) {
 	return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 }
 }
 
-constexpr real_t LOADING_LIMIT_SECONDS = 5.0;
+constexpr double MAIN_THREAD_LIMIT_MS = 5.0;
 constexpr const char* URL_P_NAME = "url";
 
 constexpr const char* MAXIMUM_SCREEN_SPACE_DESC = "The maximum number of pixels of error when rendering this tileset.\nThis is used to select an appropriate level-of-detail.\n\nWhen a tileset uses the older layer.json / quantized-mesh format rather than 3D Tiles, this value is effectively divided by 8.0.\nSo the default value of 16.0 corresponds to the standard value for quantized-mesh terrain of 2.0";
@@ -111,107 +107,73 @@ public:
 	Cesium3DTilesSelection::TilesetContentOptions contentOptions{};
 };
 
-inline void extract_properties_from_bounding_box(const CesiumGeometry::OrientedBoundingBox& box, Dictionary* refProperties, const CesiumGeoreference* georeference) {
-	const Transform3D& ecefToEngineXform = georeference->get_tx_ecef_to_engine();
+namespace {
 
-	Vector3 size = CesiumMathUtils::from_glm_vec3(box.getLengths());
-	Vector3 center = CesiumMathUtils::from_glm_vec3(box.getCenter());
-	const glm::mat3& halfAxes = box.getHalfAxes();
+/// Tells `callback` the kind of a tile's bounding volume (BoundingType) and its size and place in the engine frame: centre
+/// and radius of a sphere, the box around any other kind.
+void draw_debug_volume(const Cesium3DTilesSelection::BoundingVolume& volume, const Callable& callback, const CesiumGeoreference* georeference) {
+	const Transform3D toEngine = georeference != nullptr ? georeference->get_tx_ecef_to_engine() : Transform3D();
+	const glm::dvec3 origin = georeference != nullptr && georeference->get_origin_type_raw() == CesiumGeoreference::OriginType::CartographicOrigin
+			? georeference->get_ecef_position()
+			: glm::dvec3(0.0);
+	auto place = [&](const glm::dvec3& ecef) { return toEngine.xform(CesiumMathUtils::from_glm_vec3(ecef - origin)); };
 
-	const glm::dvec3& basisX = halfAxes[0];
-	const glm::dvec3& basisY = halfAxes[1];
-	const glm::dvec3& basisZ = halfAxes[2];
-	Basis basisLocal = Basis(
-		CesiumMathUtils::from_glm_vec3(basisX),
-		CesiumMathUtils::from_glm_vec3(basisY),
-		CesiumMathUtils::from_glm_vec3(basisZ)
-	).orthonormalized();
-
-	Transform3D xform = ecefToEngineXform * Transform3D(basisLocal, center);
-
-	// Check if we are georeferenced with cartographic origin and substract the origin if so
-	if (georeference->get_origin_type() == static_cast<int32_t>(CesiumGeoreference::OriginType::CartographicOrigin)) {
-		const Vector3 relativeOrigin = ecefToEngineXform.xform(CesiumMathUtils::from_glm_vec3(georeference->get_ecef_position()));
-		xform.set_origin(xform.get_origin() - relativeOrigin);
+	Dictionary properties;
+	if (const auto* sphere = std::get_if<CesiumGeometry::BoundingSphere>(&volume)) {
+		properties["center"] = place(sphere->getCenter());
+		properties["radius"] = sphere->getRadius();
 	}
-
-	if( !refProperties->has("size") ) {
-		(*refProperties)["size"] = size;
+	else {
+		const CesiumGeometry::OrientedBoundingBox box = Cesium3DTilesSelection::getOrientedBoundingBoxFromBoundingVolume(volume);
+		const glm::dmat3& axes = box.getHalfAxes();
+		Basis basis;
+		for (int32_t i = 0; i < 3; ++i) {
+			basis.set_column(i, CesiumMathUtils::from_glm_vec3(axes[i]));
+		}
+		properties["size"] = CesiumMathUtils::from_glm_vec3(box.getLengths());
+		properties["transform"] = Transform3D(toEngine.basis * basis.orthonormalized(), place(box.getCenter()));
 	}
-	if( !refProperties->has("transform") ) {
-		(*refProperties)["transform"] = xform;
+	// (EBoundingType has the kinds in the order of the variant, after None)
+	callback.call(static_cast<int32_t>(volume.index() + 1), properties);
+}
+
+/// Tilesets that are gone, but whose tiles were still loading: these finish on the workers and are thrown away here, on the
+/// main thread. Nothing else would do it.
+struct RetiredTileset {
+	CesiumAsync::AsyncSystem system;
+	CesiumAsync::SharedFuture<void> done;
+};
+std::vector<RetiredTileset>& s_retired = *new std::vector<RetiredTileset>(); // (never destroyed)
+
+void clear_retired() {
+	for (size_t i = 0; i < s_retired.size();) {
+		s_retired[i].system.dispatchMainThreadTasks();
+		if (s_retired[i].done.isReady()) {
+			s_retired.erase(s_retired.begin() + i);
+		}
+		else {
+			++i;
+		}
 	}
 }
 
-inline void draw_debug_volume_from_variant(const Cesium3DTilesSelection::BoundingVolume& boundingVariant, const Callable& callback, const CesiumGeoreference* georeference) {
-	// Determine the type of bounding volume
-	size_t typeIndex = boundingVariant.index();
-	EBoundingType boundingType = static_cast<EBoundingType>(typeIndex + 1);
-	Dictionary properties{};
+} // namespace
 
-	// Extract our rotation here
-	const Transform3D& ecefToEngineXform = georeference->get_tx_ecef_to_engine();
-
-	switch (boundingType) {
-        case EBoundingType::Sphere:
-        	{
-	    		const auto& sphere = std::get<CesiumGeometry::BoundingSphere>(boundingVariant);
-				Vector3 center = ecefToEngineXform.xform(CesiumMathUtils::from_glm_vec3(sphere.getCenter()));
-				if (georeference->get_origin_type() == static_cast<int32_t>(CesiumGeoreference::OriginType::CartographicOrigin)) {
-					const Vector3 relativeOrigin = ecefToEngineXform.xform(CesiumMathUtils::from_glm_vec3(georeference->get_ecef_position()));
-					center -= relativeOrigin;
-				}
-				if( !properties.has("center") ){
-					properties["center"] = center;
-				}
-				if( !properties.has("radius") ){
-					properties["radius"] = sphere.getRadius();
-				}
-			}
-			break;
-        case EBoundingType::Box:
-        	{
-	        	const auto& box = std::get<CesiumGeometry::OrientedBoundingBox>(boundingVariant);
-				extract_properties_from_bounding_box(box, &properties, georeference);
-        	}
-			break;
-        case EBoundingType::RegionWithLooseFittingHeights:
-        	{
-        		const auto& boundingRegionLoose = std::get<CesiumGeospatial::BoundingRegionWithLooseFittingHeights>(boundingVariant);
-        		const CesiumGeometry::OrientedBoundingBox& box = boundingRegionLoose.getBoundingRegion().getBoundingBox();
-        		extract_properties_from_bounding_box(box, &properties, georeference);
-        	}
-        case EBoundingType::Region:
-	        	{
-		        	const auto& region = std::get<CesiumGeospatial::BoundingRegion>(boundingVariant);
-		        	const CesiumGeometry::OrientedBoundingBox& box = region.getBoundingBox();
-		        	extract_properties_from_bounding_box(box, &properties, georeference);
-	        	}
-        	break;
-        case EBoundingType::CellVolume:
-        case EBoundingType::CylinderRegion:
-      	default:
-      		{
-				ERR_PRINT("NOT YET IMPLEMENTED");
-      		}
-        	break;
-      		// Not identified, send in debug
-    }
-	
-	// Call the GDScript function
-	godot::Array callback_args;
-	callback_args.push_back(static_cast<int32_t>(boundingType));
-	callback_args.push_back(properties);
-	callback.callv(callback_args);
+void Cesium3DTileset::finish_retired(double seconds)
+{
+	const auto start = std::chrono::steady_clock::now();
+	for (clear_retired(); !s_retired.empty() && ms_since(start) < seconds * 1000.0; clear_retired()) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
 }
 
 Cesium3DTileset::Cesium3DTileset()
 {
 	this->m_initialLoadingFinished = false;
-	this->m_tilesetConfig = new OpaqueTilesetOptions();
+	this->m_tilesetConfig = std::make_unique<OpaqueTilesetOptions>();
 	//Set all the default values for the tileset options that are not exposed to the editor
-	this->m_tilesetConfig->options.mainThreadLoadingTimeLimit = LOADING_LIMIT_SECONDS;
-	this->m_tilesetConfig->options.tileCacheUnloadTimeLimit = LOADING_LIMIT_SECONDS;
+	this->m_tilesetConfig->options.mainThreadLoadingTimeLimit = MAIN_THREAD_LIMIT_MS;
+	this->m_tilesetConfig->options.tileCacheUnloadTimeLimit = MAIN_THREAD_LIMIT_MS;
 	// Bake KHR_texture_transform into the UVs (the material code ignores it)
 	this->m_tilesetConfig->contentOptions.applyTextureTransform = true;
 	this->m_fader.on_copy = [this](const Ref<Material>& copy) {
@@ -230,9 +192,9 @@ Cesium3DTileset::Cesium3DTileset()
 
 
 Cesium3DTileset::~Cesium3DTileset() {
-	this->cancel_rebuilds();
-	if (this->m_remoteAccessor != nullptr) {
-		this->m_remoteAccessor->cancel();
+	this->release_tileset(); // (nothing of the node itself: it is half gone here, and the tiles in the tree with it)
+	if (this->m_georeference != nullptr) {
+		this->m_georeference->unregister_tileset(this);
 	}
 }
 
@@ -328,9 +290,13 @@ int64_t Cesium3DTileset::get_maximum_cached_megabytes() const
 
 void Cesium3DTileset::set_url(const String& url)
 {
-	//Assert the source
+	if (url == this->m_url) {
+		return;
+	}
 	this->m_url = url;
-	this->recreate_tileset();
+	// The tiles of the old one go at once; the new one loads with the next update
+	this->unload_tileset();
+	this->update_configuration_warnings();
 }
 
 const String& Cesium3DTileset::get_url() const
@@ -368,7 +334,7 @@ void Cesium3DTileset::refresh_lights(bool flashingOnly)
 			continue; // freed with its last tile
 		}
 		if (!flashingOnly || material->has_meta("light_flash")) {
-			CesiumGDModelLoader::update_light_material(material, this->m_lightState);
+			tile_loader::update_light_material(material, this->m_lightState);
 		}
 		this->m_lightMaterials[kept++] = id;
 	}
@@ -445,7 +411,7 @@ void Cesium3DTileset::update_lights(double night, double flash_time, double exti
 Ref<Shader> Cesium3DTileset::light_sprite_shader()
 {
 	if (this->m_lightSpriteShader.is_null()) {
-		this->m_lightSpriteShader = CesiumGDModelLoader::create_light_sprite_shader();
+		this->m_lightSpriteShader = tile_loader::create_light_sprite_shader();
 	}
 	return this->m_lightSpriteShader;
 }
@@ -453,7 +419,7 @@ Ref<Shader> Cesium3DTileset::light_sprite_shader()
 Ref<Shader> Cesium3DTileset::light_lamp_shader()
 {
 	if (this->m_lightLampShader.is_null()) {
-		this->m_lightLampShader = CesiumGDModelLoader::create_light_lamp_shader();
+		this->m_lightLampShader = tile_loader::create_light_lamp_shader();
 	}
 	return this->m_lightLampShader;
 }
@@ -561,19 +527,15 @@ void Cesium3DTileset::update_hidden_features()
 			const bool leaving = this->m_fader.is_fading_out(before->get_instance_id());
 			this->m_fader.cancel(before);
 			if (before->get_parent() == this) {
-				const bool visible = before->is_visible();
-				this->remove_child(before);
+				node->set_visible(before->is_visible());
+				this->hide_tile(before);
 				if (!leaving) {
-					const size_t hash = std::visit(CesiumVariantHash{}, rebuild.tile->getTileID());
-					this->register_tile(node, hash);
-					node->set_name(itos(hash));
-					node->set_visible(visible);
+					this->show_tile(node, *rebuild.tile);
 				}
 			}
 			before->queue_free();
 		}
 		this->m_rebuilds.clear();
-		this->m_rayTargetsDirty = true;
 	}
 	if (!this->m_hiddenDirty) {
 		return;
@@ -605,66 +567,51 @@ void Cesium3DTileset::update_hidden_features()
 	}
 }
 
-void Cesium3DTileset::update_ray_targets()
+void Cesium3DTileset::update_ray_tree()
 {
-	const uint64_t frame = Engine::get_singleton()->get_process_frames();
-	if (!this->m_rayTargetsDirty && frame == this->m_rayTargetsFrame) {
+	if (this->m_rayTreeRevision == this->m_tilesRevision) {
 		return;
 	}
-	this->m_rayTargetsDirty = false;
-	this->m_rayTargetsFrame = frame;
-	this->m_rayTargets.clear();
+	this->m_rayTreeRevision = this->m_tilesRevision;
+	std::vector<TileRayTree::Tile> tiles;
 	for (int32_t i = 0; i < this->get_child_count(); ++i) {
-		// Tiles out of view are detached (despawn_tile): the children are the tiles shown now
-		Cesium3DTile* tile = Object::cast_to<Cesium3DTile>(this->get_child(i));
-		if (tile == nullptr || !tile->is_visible_in_tree() || !tile->get_ray_data() || this->m_fader.is_fading_out(tile->get_instance_id())) {
-			continue;
+		// Tiles out of view are detached (hide_tile): the children are the tiles shown now
+		const Cesium3DTile* tile = Object::cast_to<Cesium3DTile>(this->get_child(i));
+		if (tile != nullptr && tile->get_ray_data() != nullptr) {
+			tiles.push_back({ tile->get_instance_id(), tile->get_ray_data(), tile->get_original_position() });
 		}
-		RayTarget target;
-		target.tile = tile;
-		target.id = tile->get_instance_id();
-		target.data = tile->get_ray_data();
-		const Transform3D local = tile->get_transform();
-		target.translationOnly = local.basis == Basis();
-		target.toLocal = target.translationOnly ? Transform3D(Basis(), -local.origin) : local.affine_inverse();
-		this->m_rayTargets.push_back(std::move(target));
 	}
+	this->m_rayTree.build(std::move(tiles));
 }
 
 Dictionary Cesium3DTileset::raycast(const Vector3& from, const Vector3& to, const Array& exclude)
 {
-	this->update_ray_targets();
+	this->update_ray_tree();
 	std::vector<uint64_t> excluded;
 	for (int64_t i = 0; i < exclude.size(); ++i) {
 		if (Object* o = exclude[i]) {
 			excluded.push_back(o->get_instance_id());
 		}
 	}
-	// Into the tileset's space once (tiles are usually only translated in it)
+	// The tileset's space is ECEF, moved to the origin
 	const Transform3D toTileset = this->get_global_transform().affine_inverse();
 	const Vector3 fromTs = toTileset.xform(from);
 	const Vector3 dirTs = toTileset.xform(to) - fromTs;
-	const RayTarget* bestTarget = nullptr;
-	TileRayHit best;
-	best.t = 1.0f;
-	for (const RayTarget& target : this->m_rayTargets) {
-		if (!excluded.empty() && std::find(excluded.begin(), excluded.end(), target.id) != excluded.end()) {
-			continue;
+	TileRayTree::Hit found;
+	this->m_rayTree.intersect(this->tiles_origin() + CesiumMathUtils::to_glm_dvec3(fromTs), CesiumMathUtils::to_glm_dvec3(dirTs), [&](const TileRayTree::Tile& tile) {
+		if (!excluded.empty() && std::find(excluded.begin(), excluded.end(), tile.id) != excluded.end()) {
+			return false;
 		}
-		const Vector3 origin = target.toLocal.xform(fromTs);
-		const Vector3 direction = target.translationOnly ? dirTs : target.toLocal.basis.xform(dirTs);
-		TileRayHit hit;
-		// t is the same fraction of the segment in every space (affine maps)
-		if (target.data->intersect(origin, direction, best.t, hit)) {
-			best = hit;
-			bestTarget = &target;
-		}
-	}
+		const Node3D* node = Object::cast_to<Node3D>(ObjectDB::get_instance(ObjectID(tile.id)));
+		return node != nullptr && node->is_visible_in_tree() && !this->m_fader.is_fading_out(tile.id);
+	}, found);
+	const TileRayTree::Tile* bestTarget = found.tile;
+	const TileRayHit& best = found.hit;
 	Dictionary result;
 	if (bestTarget == nullptr) {
 		return result;
 	}
-	Cesium3DTile* tile = bestTarget->tile;
+	Cesium3DTile* tile = Object::cast_to<Cesium3DTile>(ObjectDB::get_instance(ObjectID(bestTarget->id)));
 	const Basis normalBasis = tile->get_global_transform().basis.inverse().transposed();
 	int32_t localSurface = -1;
 	MeshInstance3D* node = tile->surface_node(best.surface, localSurface);
@@ -680,6 +627,9 @@ Dictionary Cesium3DTileset::raycast(const Vector3& from, const Vector3& to, cons
 	result["surface_material"] = String::utf8(bestTarget->data->get_surface_material(best.surface).c_str());
 	if (best.hasUv) {
 		result["uv"] = best.uv;
+		if (best.landcover >= 0) {
+			result["landcover_class"] = best.landcover;
+		}
 	}
 	const std::shared_ptr<const TileFeatures>& features = tile->get_features();
 	result["feature"] = features != nullptr && best.feature >= 0 && static_cast<size_t>(best.feature) < features->size()
@@ -750,9 +700,9 @@ Ref<Material> Cesium3DTileset::get_water_material() const
 
 void Cesium3DTileset::ensure_tileset_loaded(bool isGeoreferenced)
 {
-	if (this->m_activeTileset == nullptr) {
+	clear_retired();
+	if (this->m_activeTileset == nullptr && !this->m_url.strip_edges().is_empty()) {
 		if (isGeoreferenced) {
-			this->m_georeference->set_should_update_origin(true);
 			this->m_georeference->register_tileset_to_move_origin(this);
 		}
 		this->load_tileset();
@@ -922,6 +872,7 @@ void Cesium3DTileset::select_tiles(const std::vector<Cesium3DTilesSelection::Vie
 		}
 	}
 	std::swap(this->m_shownTiles, this->m_shownScratch);
+	this->m_initialLoadingFinished = this->m_initialLoadingFinished || (!this->m_shownTiles.empty() && this->m_frameStats.loadQueue == 0);
 	if (this->m_lodFadeSeconds > 0.0) {
 		std::vector<const Cesium3DTilesSelection::Tile*> gone;
 		for (const CesiumUtility::IntrusivePointer<const Cesium3DTilesSelection::Tile>& tile : updateResult.tilesFadingOut) {
@@ -936,13 +887,10 @@ void Cesium3DTileset::select_tiles(const std::vector<Cesium3DTilesSelection::Vie
 	}
 	if (this->m_lodFadeSeconds > 0.0 || this->m_fader.count() > 0) {
 		for (Cesium3DTile* node : this->m_fader.advance(this->get_process_delta_time(), this->m_lodFadeSeconds)) {
-			if (node->get_parent() == this) {
-				this->remove_child(node);
-			}
+			this->hide_tile(node);
 		}
 	}
 	this->m_frameStats.nodesMs = ms_since(start);
-	this->m_rayTargetsDirty = true;
 }
 
 void Cesium3DTileset::fade_changes(const std::unordered_set<const Cesium3DTilesSelection::Tile*>& before, const std::vector<const Cesium3DTilesSelection::Tile*>& gone) {
@@ -1060,15 +1008,6 @@ bool Cesium3DTileset::is_initial_loading_finished() const
 	return this->m_initialLoadingFinished;
 }
 
-void Cesium3DTileset::free_tile(Cesium3DTile* tileInstance, uint64_t tileHash) {
-	this->m_rayTargetsDirty = true;
-	if (tileInstance == nullptr) {
-		return;
-	}
-	// Mark for deletion and empty the slot on the hash map
-	tileInstance->queue_free();
-}
-
 bool Cesium3DTileset::is_georeferenced(CesiumGeoreference** outRef) const
 {
 	if (this->m_georeference != nullptr) {
@@ -1098,16 +1037,48 @@ void Cesium3DTileset::move_origin(const glm::dvec3& ecefOrigin) {
 		currMesh->apply_position_on_globe(ecefOrigin);
 	}
 	this->m_frameStats.originMs = ms_since(start);
-	this->m_rayTargetsDirty = true;
 }
 
 void Cesium3DTileset::set_for_each_tile_func(const Callable& onTileFunc) {
 	this->m_forEachTileFunction = onTileFunc;
 }
 
-void Cesium3DTileset::recreate_tileset()
+void Cesium3DTileset::unload_tileset()
 {
-	// NYI: Implementation of editor level rendering is pending
+	if (this->m_activeTileset != nullptr) {
+		this->m_fader.clear();
+		for (int32_t i = this->get_child_count() - 1; i >= 0; --i) {
+			if (Cesium3DTile* tile = Object::cast_to<Cesium3DTile>(this->get_child(i))) {
+				this->hide_tile(tile);
+			}
+		}
+	}
+	this->release_tileset();
+	this->m_shownTiles.clear();
+	this->m_rayTree.clear();
+	this->m_lightMaterials.clear();
+	this->m_hiddenDirty = false;
+	this->m_initialLoadingFinished = false;
+	this->m_frameStats = FrameStats();
+	std::fill(std::begin(this->m_lastStats), std::end(this->m_lastStats), UINT32_MAX);
+}
+
+void Cesium3DTileset::release_tileset()
+{
+	this->cancel_rebuilds();
+	if (this->m_remoteAccessor != nullptr) {
+		this->m_remoteAccessor->cancel();
+		this->m_remoteAccessor = nullptr;
+	}
+	if (this->m_renderResources != nullptr) {
+		this->m_renderResources->forget_tileset(); // the workers may still be building tiles with it
+		this->m_renderResources = nullptr;
+	}
+	if (this->m_activeTileset != nullptr) {
+		s_retired.push_back({ this->m_activeTileset->getAsyncSystem(), this->m_activeTileset->getAsyncDestructionCompleteEvent() });
+		this->m_activeTileset = nullptr;
+		clear_retired();
+	}
 }
 
 void Cesium3DTileset::load_tileset()
@@ -1128,15 +1099,6 @@ void Cesium3DTileset::load_tileset()
 
 	// Accepts http://, https://, res://, user://, file:// and absolute paths
 	const String url = GodotFileAssetAccessor::normalize_local_url(this->m_url);
-	if (url.is_empty()) {
-		ERR_PRINT("[3D Tiles] Cesium3DTileset has no url set");
-		return;
-	}
-	this->cancel_rebuilds();
-	this->m_shownTiles.clear(); // the old tileset's tiles are gone
-	this->m_fader.clear();
-	this->m_rayTargets.clear();
-	this->m_rayTargetsDirty = true;
 	this->m_activeTileset = std::make_unique<Cesium3DTilesSelection::Tileset>(
 		this->create_tileset_externals(url),
 		url.utf8().get_data(),
@@ -1146,10 +1108,6 @@ void Cesium3DTileset::load_tileset()
 
 Cesium3DTilesSelection::TilesetExternals Cesium3DTileset::create_tileset_externals(const String& url)
 {
-	if (this->m_remoteAccessor != nullptr) {
-		this->m_remoteAccessor->cancel(); // of the tileset before this one
-		this->m_remoteAccessor = nullptr;
-	}
 	std::shared_ptr<CesiumAsync::IAssetAccessor> accessor;
 	const std::string rootUrl = url.utf8().get_data();
 	if (RemoteAssetAccessor::is_remote_url(rootUrl)) {
@@ -1209,15 +1167,11 @@ bool Cesium3DTileset::render_tile_as_node(const Cesium3DTilesSelection::Tile& ti
 	}
 
 	if (!foundNode->is_inside_tree()) {
-		size_t hash = std::visit(CesiumVariantHash{}, tile.getTileID());
-		this->register_tile(foundNode, hash);
-		foundNode->set_name(itos(hash));
+		this->show_tile(foundNode, tile);
 	}
 	
 	if (!this->m_debugVolumesFunction.is_null()) {
-		// Get the xform for the current tile rotation
-		// Basis + Zero pos * ecef_engine_xform()
-		draw_debug_volume_from_variant(tile.getBoundingVolume(), this->m_debugVolumesFunction, this->m_georeference);
+		draw_debug_volume(tile.getBoundingVolume(), this->m_debugVolumesFunction, this->m_georeference);
 	}
 
 	if (!this->m_forEachTileFunction.is_null()) {
@@ -1247,46 +1201,45 @@ void Cesium3DTileset::despawn_tile(const Cesium3DTilesSelection::Tile& tile)
 	// transform changes (with every instanced batch under them). Leaving the tree also takes
 	// the collision out of the physics space. render_tile_as_node re-adds the tile, placed
 	// for the current origin.
-	this->remove_child(foundNode);
+	this->hide_tile(foundNode);
 }
 
-void Cesium3DTileset::despawn_tile_deferred(const Cesium3DTilesSelection::Tile& tile)
+glm::dvec3 Cesium3DTileset::tiles_origin() const
 {
-}
-
-bool Cesium3DTileset::try_get_tile_from_instance_id(const ObjectID& objectId, Cesium3DTile** outNode)
-{
-	*outNode = Object::cast_to<Cesium3DTile>(ObjectDB::get_instance(objectId));
-	return *outNode != nullptr;
-}
-
-
-void Cesium3DTileset::process_tile_chunk(const std::vector<Cesium3DTilesSelection::Tile*> &tilesView, int32_t offset, int32_t size) {
-	// NOTE: This function is meant to run on a worker thread
-	// Given a certain buffer window for our chunk, we can access the memory and render those tiles individually
-	for (int32_t i = offset; i < size; i++)
-	{
-		this->render_tile_as_node(*tilesView.at(i));
-	}
-}
-
-
-void Cesium3DTileset::register_tile(Cesium3DTile *instance, size_t hash) {
-	// Streamed content never gets an owner, so it is not saved into scenes
-	this->add_child(instance, false);
-	tileCount++;
 	const bool trueOrigin = this->m_georeference == nullptr ||
 			this->m_georeference->get_origin_type_raw() == CesiumGeoreference::OriginType::TrueOrigin;
-	instance->apply_position_on_globe(trueOrigin ? glm::dvec3(0.0) : this->m_georeference->get_ecef_position());
+	return trueOrigin ? glm::dvec3(0.0) : this->m_georeference->get_ecef_position();
 }
 
-
-bool Cesium3DTileset::get_show_hierarchy() const {
-	return this->m_showHierarchy;
+void Cesium3DTileset::show_tile(Cesium3DTile* node, const Cesium3DTilesSelection::Tile& tile)
+{
+	node->set_name(itos(std::visit(CesiumVariantHash{}, tile.getTileID())));
+	// Streamed content never gets an owner, so it is not saved into scenes
+	this->add_child(node, false);
+	node->apply_position_on_globe(this->tiles_origin());
+	this->tiles_changed();
+	this->emit_signal("tile_shown", node);
 }
 
-void Cesium3DTileset::set_show_hierarchy(bool show) {
-	this->m_showHierarchy = show;
+void Cesium3DTileset::hide_tile(Cesium3DTile* node)
+{
+	if (node->get_parent() != this) {
+		return;
+	}
+	this->tiles_changed();
+	this->emit_signal("tile_hidden", node);
+	this->remove_child(node);
+}
+
+TypedArray<Cesium3DTile> Cesium3DTileset::get_shown_tiles() const
+{
+	TypedArray<Cesium3DTile> tiles;
+	for (int32_t i = 0; i < this->get_child_count(); ++i) {
+		if (Cesium3DTile* tile = Object::cast_to<Cesium3DTile>(this->get_child(i))) {
+			tiles.push_back(tile);
+		}
+	}
+	return tiles;
 }
 
 void Cesium3DTileset::_bind_methods()
@@ -1348,6 +1301,10 @@ void Cesium3DTileset::_bind_methods()
 	ClassDB::bind_method(D_METHOD("set_light_sprites", "enabled"), &Cesium3DTileset::set_light_sprites);
 	ClassDB::bind_method(D_METHOD("get_light_sprites"), &Cesium3DTileset::get_light_sprites);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "light_sprites"), "set_light_sprites", "get_light_sprites");
+	// The tiles in the scene: each one as it comes in (its nodes: Cesium3DTile.get_drawn_nodes), and just before it goes. A tile
+	// that is hidden may be shown again, as the same node.
+	ADD_SIGNAL(MethodInfo("tile_shown", PropertyInfo(Variant::OBJECT, "tile", PROPERTY_HINT_NODE_TYPE, "Cesium3DTile")));
+	ADD_SIGNAL(MethodInfo("tile_hidden", PropertyInfo(Variant::OBJECT, "tile", PROPERTY_HINT_NODE_TYPE, "Cesium3DTile")));
 	// A soft change of detail draws a tile with copies of its materials: this is each new copy
 	ADD_SIGNAL(MethodInfo("material_copied", PropertyInfo(Variant::OBJECT, "material", PROPERTY_HINT_RESOURCE_TYPE, "Material")));
 	ClassDB::bind_method(D_METHOD("set_lod_fade_seconds", "seconds"), &Cesium3DTileset::set_lod_fade_seconds);
@@ -1403,10 +1360,6 @@ void Cesium3DTileset::_bind_methods()
 	ClassDB::bind_method(D_METHOD("get_disk_cache_check_hours"), &Cesium3DTileset::get_disk_cache_check_hours);
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "disk_cache_check_hours", PROPERTY_HINT_RANGE, "0,720,0.1,or_greater"), "set_disk_cache_check_hours", "get_disk_cache_check_hours");
 
-	ClassDB::bind_method(D_METHOD("set_show_hierarchy", "showHierarchy"), &Cesium3DTileset::set_show_hierarchy);
-	ClassDB::bind_method(D_METHOD("get_show_hierarchy"), &Cesium3DTileset::get_show_hierarchy);
-	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "show_hierarchy"), "set_show_hierarchy", "get_show_hierarchy");
-	
 #pragma endregion
 
 #pragma region Public methods
@@ -1416,7 +1369,8 @@ void Cesium3DTileset::_bind_methods()
 	ClassDB::bind_method(D_METHOD("get_frame_stats"), &Cesium3DTileset::get_frame_stats);
 	ClassDB::bind_method(D_METHOD("get_stream_stats"), &Cesium3DTileset::get_stream_stats);
 	ClassDB::bind_method(D_METHOD("set_debug_bounding_volumes_func", "onTileDrawn"), &Cesium3DTileset::set_debug_boundig_volumes_func);
-	ClassDB::bind_method(D_METHOD("free_tile"), &Cesium3DTileset::free_tile);
+	ClassDB::bind_method(D_METHOD("get_shown_tiles"), &Cesium3DTileset::get_shown_tiles);
+	ClassDB::bind_method(D_METHOD("get_tiles_revision"), &Cesium3DTileset::get_tiles_revision);
 	ClassDB::bind_method(D_METHOD("set_for_each_tile_func", "onTileFunc"), &Cesium3DTileset::set_for_each_tile_func);
 #pragma endregion
 
@@ -1442,6 +1396,17 @@ void Cesium3DTileset::_enter_tree() {
 	// georeference parent carries the rotation. Older scenes saved a +90 X rotation here.
 	if (this->m_georeference != nullptr) {
 		this->set_transform(Transform3D());
+		if (this->m_activeTileset != nullptr) { // loaded before, and now back or somewhere else
+			this->m_georeference->register_tileset_to_move_origin(this);
+			this->move_origin(this->tiles_origin());
+		}
+	}
+}
+
+void Cesium3DTileset::_exit_tree() {
+	if (this->m_georeference != nullptr) {
+		this->m_georeference->unregister_tileset(this);
+		this->m_georeference = nullptr;
 	}
 }
 

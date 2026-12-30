@@ -2,6 +2,7 @@
 #define CESIUM_GLOBE_H
 
 #include "Models/CesiumGDTileset.h"
+#include "godot_cpp/variant/packed_float64_array.hpp"
 #include "godot_cpp/variant/vector3.hpp"
 #include <vector>
 #if defined(CESIUM_GD_EXT)
@@ -41,21 +42,14 @@ public:
 
 	Transform3D get_tx_ecef_to_engine() const;
 
-	Transform3D get_initial_tx_ecef_to_engine() const;
-
-	Transform3D get_initial_tx_engine_to_ecef() const;
-
-	Vector3 get_global_surface_position(const Vector3& cameraPos, const Vector3& cameraDirection);
-
 	Vector3 get_global_center_position();
 
 	Vector3 get_mouse_pos_ecef();
 
 	Vector3 get_ellipsoid_dimensions() const;
 
+	/// Where a ray (engine coordinates) meets the WGS84 ellipsoid, in ECEF; (NAN, NAN, NAN) where it does not.
 	Vector3 ray_to_surface(const Vector3& origin, const Vector3& direction) const;
-
-	Basis eus_at_ecef(const EcefVector3& ecef) const;
 
 	Vector3 get_normal_at_surface_pos(const EcefVector3& ecef) const;
 
@@ -113,40 +107,34 @@ public:
 	
 	glm::dvec3 get_lla() const;
 
+	/// Between ECEF (m) and latitude, longitude (degrees), height (m above WGS84), as three doubles.
+	static PackedFloat64Array ecef_to_lla(double x, double y, double z);
+	static PackedFloat64Array lla_to_ecef(double latitudeDeg, double longitudeDeg, double height);
+
+	/// The same in single precision (about half a metre off in ECEF).
 	Vector3 ecef_to_lat_lon_alt_rad(const EcefVector3& ecef) const;
 
 	Vector3 ecef_to_lat_lon_alt_deg(const EcefVector3& ecef) const;
 
 	EcefVector3 lat_lon_alt_rad_to_ecef(const Vector3& lla) const;
 	
+	/// The tileset's tiles are placed again whenever the origin moves, until unregister_tileset().
 	void register_tileset_to_move_origin(Cesium3DTileset* tileset);
-	
-	void update_ecef_with_lla(glm::dvec3 lla);
+	void unregister_tileset(Cesium3DTileset* tileset);
+
+	/// A position of the engine frame in ECEF, in double precision.
+	glm::dvec3 engine_to_ecef(const Vector3& position) const;
 
 	void move_origin(glm::dvec3 previousPosition);
 
-	void set_should_update_origin(bool updateOrigin);
-
-	bool get_should_update_origin() const;
-
-	const glm::dvec3& get_original_origin_ecef() const;
-	
 	void _enter_tree() override;
 	
 private:
-	EcefVector3 trace_ray_to_ellipsoid(const EcefVector3& origin, const EcefVector3& rayDirection) const;
-
-	Transform3D m_initialOriginTransform{};
-	
 	glm::dvec3 m_ecefPosition{ -1292940.0, -4740030.0, 4056960.0 };
 	bool m_frameApplied = false; // move_origin has run once (later calls with the same origin are skipped)
 	
-	glm::dvec3 m_originalEcefPosition;
-
 	real_t m_scaleFactor = 1.0;
 
-	bool m_shouldUpdateOrigin = false;
-	
 	std::vector<Cesium3DTileset*> m_trackedTilesets;
 	
 	OriginType m_originType = OriginType::CartographicOrigin;

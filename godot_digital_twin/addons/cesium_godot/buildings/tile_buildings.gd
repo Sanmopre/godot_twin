@@ -238,6 +238,7 @@ func _companion(ref: String, state: String) -> Cesium3DTileset:
 	c.add_to_group(COMPANIONS)
 	c.url = str(_entries[ref].url).path_join(_entries[ref].states[state])
 	tileset.get_parent().add_child(c)
+	get_tree().call_group(TileNodes.GROUP, &"companion_added", c)
 	return c
 
 

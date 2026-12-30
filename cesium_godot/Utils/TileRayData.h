@@ -7,6 +7,7 @@
 #include <godot_cpp/variant/aabb.hpp>
 #include <godot_cpp/variant/vector2.hpp>
 #include <godot_cpp/variant/vector3.hpp>
+#include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/packed_vector3_array.hpp>
 using namespace godot;
 #elif defined(CESIUM_GD_MODULE)
@@ -26,6 +27,7 @@ struct TileRayHit {
 	Vector3 normal;  // face normal (tile-local, unit length, either side)
 	int32_t surface = -1; // drawn surface index: the k-th tile surface with vertices and indices
 	bool hasUv = false;
+	int32_t landcover = -1; // class of the land-cover map there (TileSurfaceData::classImage), -1 = none
 	Vector2 uv; // texture coordinate there, for surfaces with TileSurfaceData::rayUv
 	int32_t feature = -1; // the triangle's feature (TileSurfaceData::features), -1 = none
 };
@@ -47,6 +49,8 @@ public:
 	const std::string& get_surface_material(int32_t surface) const;
 
 private:
+	int32_t class_at(int32_t surface, const Vector2& uv) const;
+
 	struct Node {
 		float min[3];
 		float max[3];
@@ -60,5 +64,12 @@ private:
 	std::vector<Vector2> m_uv;        // per vertex; empty when no surface has rayUv
 	std::vector<bool> m_surfaceUv;    // per surface
 	std::vector<std::string> m_materials; // per surface
+	/// Land-cover maps, one byte a texel, shared by the surfaces of a tile.
+	struct ClassMap {
+		PackedByteArray classes;
+		int32_t width = 0;
+		int32_t height = 0;
+	};
+	std::vector<ClassMap> m_classes;  // per surface
 	std::vector<Node> m_nodes;
 };

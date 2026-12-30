@@ -62,94 +62,159 @@ std::vector<TileFader::Part> TileFader::parts_of(Cesium3DTile* tile) {
 	return parts;
 }
 
-Ref<Material> TileFader::faded(const Ref<Material>& material, int32_t step) {
-	Ref<Material>& copy = m_materials[{ material->get_instance_id(), step }];
-	if (copy.is_null()) {
-		Ref<StandardMaterial3D> m = material->duplicate();
-		// The shader drops pixels by smoothstep(min, max, distance to the camera). The whole scene lies within a tiny part
-		// of this range, so all of it gets the same share t: smoothstep(s) = t, solved for s.
-		constexpr double RANGE = 1.0e6;
-		const double t = static_cast<double>(step) / STEPS;
-		const double s = 0.5 - std::sin(std::asin(1.0 - 2.0 * t) / 3.0);
-		m->set_distance_fade(BaseMaterial3D::DISTANCE_FADE_PIXEL_DITHER);
-		m->set_distance_fade_min_distance(static_cast<float>(-s * RANGE));
-		m->set_distance_fade_max_distance(static_cast<float>((1.0 - s) * RANGE));
-		copy = m;
-		if (on_copy) {
-			on_copy(copy);
-		}
+void TileFader::set_step(StandardMaterial3D* copy, int32_t step) {
+	// The shader drops pixels by smoothstep(min, max, distance to the camera). The whole scene lies within a tiny part
+	// of this range, so all of it gets the same share t: smoothstep(s) = t, solved for s.
+	constexpr double RANGE = 1.0e6;
+	const double t = static_cast<double>(step) / STEPS;
+	const double s = 0.5 - std::sin(std::asin(1.0 - 2.0 * t) / 3.0);
+	copy->set_distance_fade_min_distance(static_cast<float>(-s * RANGE));
+	copy->set_distance_fade_max_distance(static_cast<float>((1.0 - s) * RANGE));
+}
+
+int32_t TileFader::step_of(const Group& group) {
+	// The first half of the time is for the new tiles, the second for the old ones
+	const double t = group.out ? 2.0 - 2.0 * group.age : 2.0 * group.age;
+	return static_cast<int32_t>(std::lround(std::clamp(t, 0.0, 1.0) * STEPS));
+}
+
+Ref<Material> TileFader::faded(const Ref<Material>& material, Group& group) {
+	const uint64_t id = material->get_instance_id();
+	Ref<StandardMaterial3D>& copy = group.copies[id];
+	if (copy.is_valid()) {
+		return copy;
+	}
+	auto spare = m_spare.find(id);
+	const bool made = spare == m_spare.end();
+	if (made) {
+		copy = material->duplicate();
+		copy->set_distance_fade(BaseMaterial3D::DISTANCE_FADE_PIXEL_DITHER);
+	} else {
+		// What may have changed since it was used last: lamps and rooms are switched
+		copy = spare->second;
+		m_spare.erase(spare);
+		const StandardMaterial3D* now = Object::cast_to<StandardMaterial3D>(material.ptr());
+		copy->set_feature(BaseMaterial3D::FEATURE_EMISSION, now->get_feature(BaseMaterial3D::FEATURE_EMISSION));
+		copy->set_emission(now->get_emission());
+		copy->set_emission_energy_multiplier(now->get_emission_energy_multiplier());
+		copy->set_next_pass(now->get_next_pass());
+	}
+	set_step(copy.ptr(), std::max(group.step, 1));
+	if (made && on_copy) {
+		on_copy(copy);
 	}
 	return copy;
 }
 
-void TileFader::show(Fade& fade, int32_t step) {
-	if (step == fade.step) {
-		return;
-	}
-	fade.step = step;
-	for (const Part& part : fade.parts) {
-		set_part_material(part.node, part.surface, step >= STEPS ? part.before : faded(part.material, std::max(step, 1)));
+void TileFader::draw_faded(Fade& fade) {
+	if (!fade.drawn_faded) {
+		fade.drawn_faded = true;
+		for (const Part& part : fade.parts) {
+			set_part_material(part.node, part.surface, faded(part.material, *fade.group));
+		}
 	}
 }
 
-TileFader::Fade& TileFader::start(Cesium3DTile* tile) {
+void TileFader::draw_whole(Fade& fade) {
+	if (fade.drawn_faded) {
+		fade.drawn_faded = false;
+		for (const Part& part : fade.parts) {
+			set_part_material(part.node, part.surface, part.before);
+		}
+	}
+}
+
+void TileFader::start(Cesium3DTile* tile, bool out) {
 	cancel(tile);
+	std::shared_ptr<Group>& group = m_open[out ? 1 : 0];
+	if (group == nullptr) {
+		group = std::make_shared<Group>();
+		group->out = out;
+		group->step = out ? STEPS : 1;
+		m_groups.push_back(group);
+	}
 	Fade& fade = m_fades[tile->get_instance_id()];
+	fade.group = group;
 	fade.parts = parts_of(tile);
-	fade.step = STEPS;
-	return fade;
+	if (!out) {
+		draw_faded(fade);
+	}
 }
 
 void TileFader::fade_in(Cesium3DTile* tile) {
-	show(start(tile), 1);
+	start(tile, false);
 }
 
 void TileFader::fade_out(Cesium3DTile* tile) {
-	start(tile).out = true;
+	start(tile, true);
 }
 
 void TileFader::cancel(Cesium3DTile* tile) {
 	auto it = m_fades.find(tile->get_instance_id());
 	if (it != m_fades.end()) {
-		show(it->second, STEPS);
+		draw_whole(it->second);
 		m_fades.erase(it);
 	}
 }
 
 bool TileFader::is_fading_out(uint64_t tileId) const {
 	auto it = m_fades.find(tileId);
-	return it != m_fades.end() && it->second.out;
+	return it != m_fades.end() && it->second.group->out;
 }
 
 std::vector<Cesium3DTile*> TileFader::advance(double delta, double duration) {
 	std::vector<Cesium3DTile*> gone;
+	m_open[0] = m_open[1] = nullptr;
 	m_idle = m_fades.empty() ? m_idle + delta : 0.0;
-	if (m_idle > 60.0 && !m_materials.empty()) {
-		m_materials.clear();
+	if (m_idle > 60.0) {
+		m_spare.clear();
+	}
+	for (const std::shared_ptr<Group>& group : m_groups) {
+		group->age += duration > 0.0 ? delta / duration : 1.0;
+		const int32_t step = step_of(*group);
+		if (step != group->step && step > 0 && step < STEPS) {
+			for (auto& [id, copy] : group->copies) {
+				set_step(copy.ptr(), step);
+			}
+		}
+		group->step = step;
 	}
 	for (auto it = m_fades.begin(); it != m_fades.end();) {
-		Cesium3DTile* tile = Object::cast_to<Cesium3DTile>(ObjectDB::get_instance(it->first));
 		Fade& fade = it->second;
-		fade.age += duration > 0.0 ? delta / duration : 1.0;
-		// The first half of the time is for the new tiles, the second for the old ones
-		const double t = fade.out ? 2.0 - 2.0 * fade.age : 2.0 * fade.age;
-		if (tile == nullptr || (fade.out ? t <= 0.0 : t >= 1.0)) {
+		const Group& group = *fade.group;
+		Cesium3DTile* tile = Object::cast_to<Cesium3DTile>(ObjectDB::get_instance(it->first));
+		if (tile == nullptr || group.age >= (group.out ? 1.0 : 0.5)) {
 			if (tile != nullptr) {
-				show(fade, STEPS);
-				if (fade.out) {
+				draw_whole(fade);
+				if (group.out) {
 					gone.push_back(tile);
 				}
 			}
 			it = m_fades.erase(it);
 			continue;
 		}
-		show(fade, static_cast<int32_t>(std::lround(std::clamp(t, 0.0, 1.0) * STEPS)));
+		if (group.out && group.step < STEPS) {
+			draw_faded(fade); // (whole until the new tiles are)
+		}
 		++it;
+	}
+	// The copies of the groups that are through are free again
+	for (size_t i = 0; i < m_groups.size();) {
+		if (m_groups[i].use_count() == 1) {
+			for (auto& [id, copy] : m_groups[i]->copies) {
+				m_spare.emplace(id, copy);
+			}
+			m_groups.erase(m_groups.begin() + i);
+		} else {
+			++i;
+		}
 	}
 	return gone;
 }
 
 void TileFader::clear() {
 	m_fades.clear();
-	m_materials.clear();
+	m_groups.clear();
+	m_open[0] = m_open[1] = nullptr;
+	m_spare.clear();
 }

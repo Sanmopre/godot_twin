@@ -2,11 +2,12 @@
 #define TILE_FADER_H
 
 #include <godot_cpp/classes/geometry_instance3d.hpp>
-#include <godot_cpp/classes/material.hpp>
+#include <godot_cpp/classes/standard_material3d.hpp>
 #include <godot_cpp/variant/vector3.hpp>
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <vector>
 
 class Cesium3DTile;
@@ -14,7 +15,8 @@ class Cesium3DTile;
 /// Soft changes between the levels of detail of a tileset. The tiles of the new level appear as a pattern of pixels over
 /// the old ones, which stay whole meanwhile and then disappear the same way, so there is never a hole to see through.
 /// Made with the distance fade of StandardMaterial3D; surfaces with other materials (water, light sprites) switch at once.
-/// Main thread only.
+/// Every tile that is changing is drawn with copies of its materials, set once when its change begins and taken away at its
+/// end; in between only the copies' fade moves on. Main thread only.
 class TileFader {
 public:
 	/// The tile has just been shown in place of another one.
@@ -41,22 +43,35 @@ private:
 		godot::Ref<godot::Material> before; // the override it had, if any
 		godot::Ref<godot::Material> material; // what it is drawn with
 	};
-	struct Fade {
+	/// The tiles whose change began together: they share one faded copy of each material, whose fade moves on with them.
+	struct Group {
 		bool out = false;
 		double age = 0.0; // 0 to 1 over the whole change
-		int32_t step = -1;
+		int32_t step = -1; // of the copies, 1 to STEPS
+		std::map<uint64_t, godot::Ref<godot::StandardMaterial3D>> copies; // by the instance id of the material
+	};
+	struct Fade {
+		std::shared_ptr<Group> group;
+		bool drawn_faded = false;
 		std::vector<Part> parts;
 	};
 	std::map<uint64_t, Fade> m_fades; // by the instance id of the tile
-	/// Copies of the materials for each step, shared by all tiles, kept for a while: Godot compiles the shader of a
-	/// copy again when the last one with the same settings has gone.
-	std::map<std::pair<uint64_t, int32_t>, godot::Ref<godot::Material>> m_materials;
+	std::vector<std::shared_ptr<Group>> m_groups;
+	/// Groups that tiles still join: those begun since the last advance(), one for each direction.
+	std::shared_ptr<Group> m_open[2];
+	/// Copies no group uses now, for the next fades. Kept for a while: Godot compiles the shader of a copy again when the
+	/// last one with the same settings has gone.
+	std::multimap<uint64_t, godot::Ref<godot::StandardMaterial3D>> m_spare;
 	double m_idle = 0.0;
 
 	static std::vector<Part> parts_of(Cesium3DTile* tile);
-	godot::Ref<godot::Material> faded(const godot::Ref<godot::Material>& material, int32_t step);
-	void show(Fade& fade, int32_t step);
-	Fade& start(Cesium3DTile* tile);
+	godot::Ref<godot::Material> faded(const godot::Ref<godot::Material>& material, Group& group);
+	static void set_step(godot::StandardMaterial3D* copy, int32_t step);
+	/// How far the tiles of a group have appeared, 0 to STEPS.
+	static int32_t step_of(const Group& group);
+	void draw_faded(Fade& fade);
+	void draw_whole(Fade& fade);
+	void start(Cesium3DTile* tile, bool out);
 };
 
 #endif

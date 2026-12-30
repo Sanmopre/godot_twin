@@ -6,7 +6,6 @@
 #include "Models/Cesium3DTile.h"
 #include "Models/CesiumGlobe.h"
 #include "Utils/CesiumVariantHash.h"
-#include "error_names.hpp"
 #include "glm/ext/vector_double3.hpp"
 #include "glm/fwd.hpp"
 #include "godot_cpp/core/error_macros.hpp"
@@ -26,7 +25,6 @@ using namespace godot;
 #include "CesiumAsync/AsyncSystem.h"
 #include "Cesium3DTilesSelection/Tile.h"
 #include "../CesiumGDModelLoader.h"
-#include "../Utils/CesiumGDTextureLoader.h"
 #include "CesiumRasterOverlays/RasterOverlayTile.h"
 #include "CesiumRasterOverlays/RasterOverlay.h"
 #include "../Utils/CesiumMathUtils.h"
@@ -75,7 +73,11 @@ void decode_external_buffers(CesiumGltf::Model& model) {
 
 TileBuildOptions GodotPrepareRenderResources::build_options() const
 {
+	std::lock_guard<std::mutex> lock(this->m_tilesetMutex);
 	TileBuildOptions options;
+	if (this->m_tileset == nullptr) {
+		return options; // nobody will see the tile
+	}
 	options.instancing = this->m_tileset->get_instancing_mode() == Cesium3DTileset::INSTANCING_MULTIMESH;
 	options.cellSize = this->m_tileset->get_instancing_cell_size();
 	options.cache = &this->m_cache;
@@ -87,6 +89,12 @@ TileBuildOptions GodotPrepareRenderResources::build_options() const
 	options.instanceLevels = this->m_tileset->get_instance_levels();
 	options.detailCache = &this->m_details;
 	return options;
+}
+
+void GodotPrepareRenderResources::forget_tileset()
+{
+	std::lock_guard<std::mutex> lock(this->m_tilesetMutex);
+	this->m_tileset = nullptr;
 }
 
 CesiumAsync::Future<Cesium3DTilesSelection::TileLoadResultAndRenderResources> GodotPrepareRenderResources::prepareInLoadThread(const CesiumAsync::AsyncSystem& asyncSystem, Cesium3DTilesSelection::TileLoadResult&& tileLoadResult, const glm::dmat4& transform, const std::any& rendererOptions)
@@ -207,7 +215,7 @@ Cesium3DTile* GodotPrepareRenderResources::create_node(TileBuildData& tileData, 
 	if (this->m_tileset->get_create_physics_meshes()) {
 		// From the tile mesh only: no collision for instanced content (trees)
 		t = std::chrono::steady_clock::now();
-		instance->generate_tile_collision_from_faces(data->collisionFaces);
+		instance->add_collision_faces(data->collisionFaces);
 		report.collisionMs = ms_since(t);
 	}
 

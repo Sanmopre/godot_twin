@@ -19,6 +19,12 @@ using namespace godot;
 #include <unordered_map>
 #include <unordered_set>
 
+/// The window panes in the picture of a facade (tile_loader::find_glass). share < 0: not looked for.
+struct TileGlass {
+	Ref<Image> mask;
+	float share = -1.0f;
+};
+
 /// GPU resources shared by the tiles of one tileset: textures (one per decoded
 /// image), materials and instanced prototype meshes. Reference counted by the tiles
 /// that use them: every acquire() / insert() is matched by one release() when the
@@ -81,6 +87,8 @@ public:
 	struct PendingImage {
 		std::once_flag once;
 		Ref<Image> image;
+		std::once_flag glassOnce;
+		TileGlass glass;
 	};
 	using PendingImagePtr = std::shared_ptr<PendingImage>;
 

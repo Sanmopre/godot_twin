@@ -3,14 +3,13 @@
 #include "Utils/CesiumMathUtils.h"
 #include "glm/ext/vector_double3.hpp"
 #include "godot_cpp/classes/engine.hpp"
-#include "godot_cpp/classes/tile_set.hpp"
 
 
 void GeoreferencedMesh::_ready() {
 	if (Engine::get_singleton()->is_editor_hint()) return;
 
 	// True origin is a no-op
-	if (this->get_georeference()->get_origin_type_raw() == CesiumGeoreference::OriginType::TrueOrigin) {
+	if (this->get_georeference() == nullptr || this->get_georeference()->get_origin_type_raw() == CesiumGeoreference::OriginType::TrueOrigin) {
 		return;
 	}
 	// The node was placed in engine space relative to the origin: anchor it in ECEF
@@ -20,6 +19,13 @@ void GeoreferencedMesh::_ready() {
 void GeoreferencedMesh::apply_position_on_globe(const glm::dvec3& ecefOrigin) {
 	// Subtract in double, then the small offset goes to float
 	this->set_position(CesiumMathUtils::from_glm_vec3(this->m_originalPosition - ecefOrigin));
+}
+
+void GeoreferencedMesh::moved() {
+	this->apply_position_on_globe(this->current_origin_ecef());
+	if (this->m_tileset != nullptr) {
+		this->m_tileset->tiles_changed();
+	}
 }
 
 glm::dvec3 GeoreferencedMesh::current_origin_ecef() const {
@@ -44,12 +50,12 @@ void GeoreferencedMesh::set_engine_position(const Vector3& position) {
 	ERR_FAIL_NULL(georef);
 	const Vector3 offsetEcef = georef->get_tx_engine_to_ecef().basis.xform(position);
 	this->m_originalPosition = this->current_origin_ecef() + CesiumMathUtils::to_glm_dvec3(offsetEcef);
-	this->apply_position_on_globe(this->current_origin_ecef());
+	this->moved();
 }
 
 void GeoreferencedMesh::set_ecef_position(const Vector3& position) {
 	this->m_originalPosition = CesiumMathUtils::to_glm_dvec3(position);
-	this->apply_position_on_globe(this->current_origin_ecef());
+	this->moved();
 }
 
 

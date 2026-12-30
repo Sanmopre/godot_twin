@@ -6,7 +6,6 @@
 #include "Models/CesiumPropertyInfo.h"
 #include "Models/GeoreferencedNode.h"
 #include "Models/TerrainQueryLayer.h"
-#include "Utils/CesiumDebugUtils.h"
 
 #if defined(CESIUM_GD_EXT)
 #include <gdextension_interface.h>
@@ -23,7 +22,6 @@ void initialize_cesium_godot_module(ModuleInitializationLevel p_level) {
 	}
 	ClassDB::register_class<CesiumGeoreference>();
 	ClassDB::register_class<Cesium3DTileset>();
-	ClassDB::register_class<CesiumDebugUtils>();
 	ClassDB::register_class<GeoreferencedMesh>();
 	ClassDB::register_class<Cesium3DTile>();
 	ClassDB::register_class<CesiumPropertyInfo>();
@@ -31,6 +29,9 @@ void initialize_cesium_godot_module(ModuleInitializationLevel p_level) {
 }
 
 void uninitialize_cesium_godot_module(ModuleInitializationLevel p_level) {
+	if (p_level == ModuleInitializationLevel::MODULE_INITIALIZATION_LEVEL_SCENE) {
+		Cesium3DTileset::finish_retired(5.0);
+	}
 }
 
 extern "C" {
