@@ -12,7 +12,7 @@ extends Node
 ##   bulbs of a string of lights) gets an OmniLight3D of its own, which lights the walls and the street around it.
 ##   A flat panel is the lamp of a tall road light: it gets a SpotLight3D that lights the road below.
 ## - Lit windows: textured materials of window_surfaces (plaster, stone, brick facades) get an additive pass
-##   (next_pass) that lights the glass of their texture (dark, bluish texels: facades without windows have none),
+##   (next_pass) that lights the glass of their texture (dark, bluish texels, a pane of them: bricks and stones are too small),
 ##   a random share of windows lit by the local time of day.
 ## - Rooms: detailed buildings carry their windows as materials with their own picture of the lit room (emission) and
 ##   the share of all windows from which on it is lit (meta lit_share): each kind of room is on or off as a whole.
@@ -707,13 +707,15 @@ static func room_light(lit_share: float, share: float) -> float:
 
 
 const MASK_SIZE := 128
+const PANE_SIZE := 8 # texels of the mask: smaller than a window, larger than a brick
 # Glass mask of each facade texture: Texture2D instance id -> [ImageTexture or null, glass share]
 var _glass_masks := {}
 
 
 ## The glass of `texture` (window panes: dark, bluish texels) as a smooth MASK_SIZE mask with mipmaps, and its share
 ## of the texture. The texture is box-filtered down first (halvings), so curtains and reflections painted on the glass
-## average out instead of speckling.
+## average out instead of speckling. A wall without windows can have dark, bluish texels too (single bricks, joints of
+## old stone): unless some square of PANE_SIZE texels is mostly glass, there are no windows in it.
 func _glass_mask(texture: Texture2D) -> Array:
 	var id := texture.get_instance_id()
 	if _glass_masks.has(id):
@@ -731,6 +733,10 @@ func _glass_mask(texture: Texture2D) -> Array:
 		image.resize(MASK_SIZE, MASK_SIZE, Image.INTERPOLATE_BILINEAR)
 		var mask := Image.create(MASK_SIZE, MASK_SIZE, false, Image.FORMAT_L8)
 		var total := 0.0
+		var panes := PackedFloat32Array()
+		@warning_ignore("integer_division")
+		var across := MASK_SIZE / PANE_SIZE
+		panes.resize(across * across)
 		for y in MASK_SIZE:
 			for x in MASK_SIZE:
 				var c := image.get_pixel(x, y).srgb_to_linear()
@@ -738,7 +744,12 @@ func _glass_mask(texture: Texture2D) -> Array:
 				var g := smoothstep(0.30, 0.14, luma) * smoothstep(-0.03, 0.04, c.b - c.r)
 				mask.set_pixel(x, y, Color(g, g, g))
 				total += g
-		result[1] = total / (MASK_SIZE * MASK_SIZE)
+				@warning_ignore("integer_division")
+				panes[y / PANE_SIZE * across + x / PANE_SIZE] += g / (PANE_SIZE * PANE_SIZE)
+		var most := 0.0
+		for pane in panes:
+			most = maxf(most, pane)
+		result[1] = total / (MASK_SIZE * MASK_SIZE) if most >= 0.5 else 0.0
 		if result[1] >= 0.01:
 			mask.generate_mipmaps()
 			result[0] = ImageTexture.create_from_image(mask)
