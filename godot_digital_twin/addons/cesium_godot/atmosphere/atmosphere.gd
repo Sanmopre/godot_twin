@@ -113,6 +113,8 @@ const TWILIGHT_LOG_LUX := [[-18.0, -3.3], [-15.0, -3.0], [-12.0, -2.1], [-10.0, 
 ## Base and top of the fog layer (m above the ellipsoid). Ground fog: a base at or below the ground.
 @export_range(-500.0, 10000.0, 1.0, "suffix:m") var fog_base := 0.0
 @export_range(-500.0, 10000.0, 1.0, "suffix:m") var fog_top := 800.0
+## Places with a weather of their own (Precipitation, VolumetricClouds and GroundWeather show it).
+@export var areas: Array[WeatherArea] = []
 
 ## Luminance of the lit ground (cd/m2) that lights the fog and the clouds from below (city glow), set by NightLights.
 var ground_glow_luminance := 0.0
@@ -252,6 +254,36 @@ func get_precipitation() -> Precipitation:
 	return _precipitation
 
 
+## What falls at a place, and the wind that carries it: {type, intensity, wind_speed, wind_direction}.
+func precipitation_at(latitude: float, longitude: float, height: float) -> Dictionary:
+	var out := {"type": precipitation, "intensity": precipitation_intensity, "wind_speed": wind_speed, "wind_direction": wind_direction}
+	var most := 0.0
+	for area in areas:
+		var share := area.share_at(latitude, longitude)
+		if share <= most:
+			continue
+		most = share
+		out.wind_speed = area.wind_speed if area.wind_speed >= 0.0 else wind_speed
+		out.wind_direction = area.wind_direction if area.wind_speed >= 0.0 else wind_direction
+		if area.precipitation == WeatherArea.AS_THE_SCENE:
+			out.type = precipitation
+			out.intensity = precipitation_intensity
+			continue
+		var falls := area.precipitation != Precipitation.Type.NONE and height < area.rain_top
+		if area.precipitation == precipitation and falls:
+			out.type = precipitation
+			out.intensity = lerpf(precipitation_intensity, area.precipitation_intensity, share)
+		elif falls and (share >= 0.5 or precipitation == Precipitation.Type.NONE):
+			out.type = area.precipitation
+			out.intensity = area.precipitation_intensity * share
+		else:
+			out.type = precipitation
+			out.intensity = precipitation_intensity * (1.0 - share)
+	if out.intensity <= 0.0:
+		out.type = Precipitation.Type.NONE
+	return out
+
+
 ## Extinction (1/km) of the haze for the visibility: what the clear air does not already give.
 func haze_extinction_km() -> float:
 	if visibility <= 0.0:
@@ -293,6 +325,7 @@ func _update_weather() -> void:
 	_precipitation.wind_speed = wind_speed
 	_precipitation.wind_from_deg = wind_direction
 	_precipitation.particle_scale = precipitation_particle_scale
+	_precipitation.local = precipitation_at if not areas.is_empty() else Callable()
 
 
 func _process(delta: float) -> void:

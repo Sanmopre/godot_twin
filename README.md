@@ -14,7 +14,7 @@ A Godot 4.7 GDExtension and addon for building digital twins of real places: str
 - **Visibility and fog.** Meteorological visibility (haze) and a ground fog layer with base and top, in the sky, the aerial perspective and the clouds alike.
 - **Night lights.** Street lamps of the tiler's furniture layer glow and light the street near the camera, building windows light up by the local time of day, the city's light glows on the fog and clouds.
 - **Ocean.** FFT wind waves and whitecaps on the sea, surf on the beaches, sea state from the wind.
-- **Weather.** Rain, hail and snow particles around every camera, driven by the Atmosphere's Weather group. The ground gets wet, with puddles, or white, and dries or thaws again.
+- **Weather.** Rain, hail and snow particles around every camera, driven by the Atmosphere's Weather group. The ground gets wet, with puddles, or white, and dries or thaws again. Places can have a weather of their own: a storm over one town, seen from outside.
 - **Airport lights.** Light materials glow (KHR_materials_emissive_strength) and each lamp gets a sprite that keeps
   its size and brightness with distance, so runway rows stay visible as points.
 - **Ray queries.** `Cesium3DTileset.raycast()` against the tiles shown, without physics (BVH built on the load worker).
@@ -440,6 +440,31 @@ rise and fall, leaves flutter, gusts travel through the streets and run over the
 - not moved: the pictures of trees from about 170 m on, hedges and potted plants. Rays, line of sight and collision shapes know the plants at rest.
 
 Test: `test_plant_wind.gd` (its pictures need a window or xvfb).
+
+### Places with a weather of their own
+
+`Atmosphere.areas` takes **WeatherArea** resources: a circle, an ellipse or a rectangle (`latitude`, `longitude`, `half_size`, `is_round`) with a
+soft border (`edge`), and the weather inside it.
+
+```gdscript
+var storm := WeatherArea.new()
+storm.latitude = 47.1
+storm.longitude = 11.3
+storm.half_size = Vector2(12000, 12000)
+storm.own_clouds = true
+storm.clouds = [CloudLayer.make(CloudLayer.Type.CUMULUS, CloudLayer.Amount.OVERCAST, 3600.0, 10500.0)]
+storm.precipitation = Precipitation.Type.RAIN
+storm.rain_top = 3700.0
+atmosphere.areas = [storm]
+```
+
+- What an area does not set (`own_clouds` off, `AS_THE_SCENE`, 0 or -1) is as in the rest of the scene.
+- `own_clouds` pushes the scene's volumetric layers aside. Haze, fog and the curtain of rain or snow are marched together with the clouds, so they are seen
+  from outside and are right for every camera. They cast no shadows. `VolumetricClouds.MAX_DRAWN` layers are drawn, `MAX_HOLES` areas push clouds aside, the nearest first.
+- The particles follow the weather at each camera (`Atmosphere.precipitation_at()`).
+- Each area has its own stores of film, puddles and snow (`GroundWeather.ground_at()`); the shaders show the `MOST_PLACES` nearest.
+- `pack()` and `unpack()` carry an area to another computer.
+- Cirrus, the wind that moves the clouds, and the sea are the scene's.
 
 ## Airport lights
 

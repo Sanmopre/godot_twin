@@ -17,20 +17,29 @@ extends RefCounted
 ## - haze in front of the clouds comes from the shared aerial-perspective integrator;
 ## - temporal reprojection goes through an engine -> previous-clip matrix built on the CPU.
 ##
+## Areas with a weather of their own (WeatherArea) bring their own layers, which end at the border of the area, and veils:
+## curtains of rain or snow, haze and fog. The scene's layers leave out an area that has its own clouds.
+##
 ## Units: engine metres for the march (camera near the origin, +Y up at the georeference
 ## origin), kilometres for the atmosphere LUT functions.
 
 const AtmosphereShaders := preload("../atmosphere/atmosphere_lut_shaders.gd")
 
+## Layers and areas without the scene's clouds in the buffer (VolumetricClouds.MAX_DRAWN, MAX_HOLES).
 const PARAMS := """
+#define MAX_DRAWN 10
+#define MAX_HOLES 4
 // One volumetric layer (VolumetricClouds packs up to MAX_LAYERS)
 struct Layer {
 	vec4 band;       // x floor (m), y ceiling (m), z coverage, w density multiplier
-	vec4 kind;       // x type (0 cumulus, 1 stratocumulus, 2 stratus), y extinction (1/m), z sharpness, w small noise power
+	vec4 kind;       // x type (0 cumulus, 1 stratocumulus, 2 stratus, 4 veil), y extinction (1/m), z sharpness, w small
+	                 // noise power; veil: z share of the light in it, w how uneven it is
 	vec4 off_large;  // xyz wrapped ECEF offset (m), w noise scale (m)
 	vec4 off_medium;
 	vec4 off_small;
 	vec4 xl;         // xy wrapped east/north offset (m), z scale (m)
+	vec4 area;       // where it is: middle (engine x, z), half sizes (m); z 0: everywhere
+	vec4 border;     // x width of the area's border (m), y 1: round, 0: a rectangle
 };
 
 layout(set = 0, binding = 5, std430) restrict readonly buffer CloudParams {
@@ -49,8 +58,9 @@ layout(set = 0, binding = 5, std430) restrict readonly buffer CloudParams {
 	                          // illuminance), w ambient strength
 	vec4 sizes;               // xy cloud buffer size, zw full resolution; shadow pass: x map size (texels), y extent (m)
 	vec4 cirrus;              // x height (m), y coverage (0 = none), z opacity, w scale (m)
-	vec4 cirrus_off;          // xy wrapped east/north offset (m)
-	Layer layers[3];
+	vec4 cirrus_off;          // xy wrapped east/north offset (m), z number of holes
+	Layer layers[MAX_DRAWN];
+	vec4 holes[2 * MAX_HOLES]; // areas without the scene's layers, each as Layer.area and Layer.border
 } c;
 """
 
@@ -78,6 +88,27 @@ vec4 profile(int type, float h) {
 	return vec4(1.0, 0.25, 1.0, 1.0); // stratus
 }
 
+// Share of an area's weather at P: 0 outside, 1 inside of its border. The curve of the Earth moves it by some 100 m at
+// the end of the view: that does not show.
+float area_share(vec4 area, vec4 border, vec3 P) {
+	vec2 q = abs(P.xz - area.xy);
+	float inside = border.y > 0.5 ? (1.0 - length(q / area.zw)) * min(area.z, area.w) : min(area.z - q.x, area.w - q.y);
+	return smoothstep(0.0, border.x, inside);
+}
+
+// How much of layer i there is at P: its own area, or for the scene's layers what the areas leave.
+float presence(int i, vec3 P) {
+	vec4 area = c.layers[i].area;
+	if (area.z > 0.0) {
+		return area_share(area, c.layers[i].border, P);
+	}
+	float left = 1.0;
+	for (int k = 0; k < int(c.cirrus_off.z); k++) {
+		left *= 1.0 - area_share(c.holes[2 * k], c.holes[2 * k + 1], P);
+	}
+	return left;
+}
+
 // Density of layer i at P (engine space), at this altitude (m above the planet radius), 0..1.
 float cloud_density(int i, vec3 P, float altitude, float lod) {
 	Layer l = c.layers[i];
@@ -85,14 +116,42 @@ float cloud_density(int i, vec3 P, float altitude, float lod) {
 	if (h <= 0.0 || h >= 1.0) {
 		return 0.0;
 	}
+	float here = presence(i, P);
+	if (here <= 0.0) {
+		return 0.0;
+	}
 	int type = int(l.kind.x);
+	if (type == 4) {
+		vec2 at = vec2(dot(P, c.east_engine.xyz), dot(P, c.north_engine.xyz)) + l.xl.xy;
+		float billow = textureLod(noise_xl, at / (l.xl.z * 0.21), 0.0).r;
+		// It thins out towards an uneven border, and upwards
+		here = clamp(here + (billow - 0.55) * 1.6 * (1.0 - here), 0.0, 1.0);
+		float veil = smoothstep(0.25, 1.0, here) * smoothstep(1.0, 0.85, h);
+		if (l.kind.w > 0.0) {
+			// Showers: streaks from the cloud to the ground, some kilometres wide
+			float uneven = textureLod(noise_xl, at / l.xl.z, 0.0).r * 0.6 + billow * 0.4;
+			veil *= mix(1.0, smoothstep(0.25, 0.7, uneven) * 1.6, l.kind.w);
+		}
+		return veil;
+	}
+	vec2 en = vec2(dot(P, c.east_engine.xyz), dot(P, c.north_engine.xyz));
+	float xl = textureLod(noise_xl, (en + l.xl.xy) / l.xl.z, 0.0).r;
+	if (type != 2 && l.area.z > 0.0) {
+		// Clouds of an area: an uneven border, and tops that rise to different heights and get lower towards it
+		float billow = textureLod(noise_xl, (en + l.xl.xy) / (l.xl.z * 0.21), 0.0).r;
+		here = clamp(here + (billow - 0.55) * 1.6 * (1.0 - here), 0.0, 1.0);
+		h /= mix(0.3, 1.0, smoothstep(0.0, 1.0, here)) * mix(0.7, 1.0, smoothstep(0.3, 0.7, billow));
+		if (here <= 0.0 || h >= 1.0) {
+			return 0.0;
+		}
+	}
 	vec4 g = profile(type, h);
 	float edge = type == 2 ? smoothstep(0.0, 0.15, h) * smoothstep(1.0, 0.75, h)
 			: min(smoothstep(0.0, 0.1, h), smoothstep(1.0, 0.9, h));
-	vec2 en = vec2(dot(P, c.east_engine.xyz), dot(P, c.north_engine.xyz));
-	float xl = textureLod(noise_xl, (en + l.xl.xy) / l.xl.z, 0.0).r;
 	vec3 e = mat3(c.engine_to_ecef) * P;
-	float coverage = l.band.z * 1.01;
+	// Towards the border the clouds get fewer and thinner
+	float coverage = l.band.z * 1.01 * mix(0.45, 1.0, here);
+	edge *= smoothstep(0.0, 0.2, here);
 	float large = textureLod(noise_large, (e + l.off_large.xyz) / l.off_large.w, 0.0).r;
 	float medium = 1.0 - textureLod(noise_medium, (e + l.off_medium.xyz) / l.off_medium.w, 0.0).r;
 	if (type == 2) {
@@ -117,14 +176,17 @@ float cloud_density(int i, vec3 P, float altitude, float lod) {
 
 float extinction_at(int i, float density) {
 	Layer l = c.layers[i];
+	if (int(l.kind.x) == 4) {
+		return l.kind.y * density;
+	}
 	return l.kind.y * pow(clamp(density * l.band.w, 0.0, 1.0), l.kind.z);
 }
 
-// Extinction (1/m) of every layer at P.
+// Extinction (1/m) of every layer of clouds at P (veils scatter the light on: they cast no shadows).
 float extinction_all(vec3 P, float altitude, float lod) {
 	float sigma = 0.0;
 	for (int i = 0; i < int(c.planet.z); i++) {
-		if (altitude > c.layers[i].band.x && altitude < c.layers[i].band.y) {
+		if (altitude > c.layers[i].band.x && altitude < c.layers[i].band.y && c.layers[i].kind.x < 3.5) {
 			sigma += extinction_at(i, cloud_density(i, P, altitude, lod));
 		}
 	}
@@ -134,7 +196,9 @@ float extinction_all(vec3 P, float altitude, float lod) {
 float top_of_layers() {
 	float top = -1e9;
 	for (int i = 0; i < int(c.planet.z); i++) {
-		top = max(top, c.layers[i].band.y);
+		if (c.layers[i].kind.x < 3.5) {
+			top = max(top, c.layers[i].band.y);
+		}
 	}
 	return top;
 }
@@ -207,6 +271,33 @@ vec2 sphere_hits(vec3 o, vec3 d, float radius) {
 	return vec2(-b - s, -b + s);
 }
 
+// Length of a step (m) through a veil of this extinction (1/m).
+float veil_step(float extinction) {
+	return clamp(0.25 / max(extinction, 1e-6), 0.2 * c.march.x, c.march.y);
+}
+
+// Where a ray over the ground (o, d: x and z) is inside an area: from, to; from > to when it misses it.
+vec2 over_area(vec4 area, bool is_round, vec2 o, vec2 d) {
+	vec2 q = (o - area.xy) / area.zw;
+	vec2 e = d / area.zw;
+	if (is_round) {
+		float a = max(dot(e, e), 1e-20);
+		float b = dot(q, e);
+		float disc = b * b - a * (dot(q, q) - 1.0);
+		if (disc < 0.0) {
+			return vec2(1.0, -1.0);
+		}
+		float s = sqrt(disc);
+		return vec2(-b - s, -b + s) / a;
+	}
+	e = mix(e, vec2(1e-10), lessThan(abs(e), vec2(1e-10)));
+	vec2 t0 = (-1.0 - q) / e;
+	vec2 t1 = (1.0 - q) / e;
+	vec2 lo = min(t0, t1);
+	vec2 hi = max(t0, t1);
+	return vec2(max(lo.x, lo.y), min(hi.x, hi.y));
+}
+
 // --- Shadow ray towards a light (after SunshineClouds2 sampleLighting) -------------------
 // Optical depth from P towards L, quadratic step spacing (dense near the sample); then the layers above the end of
 // that ray, one sample each at their middle (other layers' shadows).
@@ -233,7 +324,7 @@ float light_optical_depth(vec3 o_centre, vec3 P, vec3 L, float lod) {
 	for (int i = 0; i < int(c.planet.z); i++) {
 		Layer l = c.layers[i];
 		float mid_alt = 0.5 * (l.band.x + l.band.y);
-		if (mid_alt <= end_alt) {
+		if (mid_alt <= end_alt || l.kind.x > 3.5) {
 			continue;
 		}
 		float t_mid = total + (mid_alt - end_alt) / mu;
@@ -327,8 +418,7 @@ void main() {
 
 	// The ray's span in each layer's shell, nearest first
 	int count = int(c.planet.z);
-	vec2 spans[3];
-	int order[3];
+	vec3 spans[MAX_DRAWN]; // from, to, first step
 	int n_spans = 0;
 	for (int i = 0; i < count; i++) {
 		float r_floor = R + c.layers[i].band.x;
@@ -353,18 +443,33 @@ void main() {
 			t1 = h_floor.x > 0.0 ? h_floor.x : h_ceil.y;
 		}
 		t1 = min(t1, t_limit);
+		vec4 area = c.layers[i].area;
+		if (area.z > 0.0) {
+			// Only while the ray is over the area
+			vec2 in_area = over_area(area, c.layers[i].border.y > 0.5, ro.xz, d.xz);
+			t0 = max(t0, in_area.x);
+			t1 = min(t1, in_area.y);
+		}
 		if (t1 > t0) {
 			int k = n_spans;
 			while (k > 0 && spans[k - 1].x > t0) {
 				spans[k] = spans[k - 1];
-				order[k] = order[k - 1];
 				k--;
 			}
-			spans[k] = vec2(t0, t1);
-			order[k] = i;
+			spans[k] = vec3(t0, t1, c.layers[i].kind.x > 3.5 ? veil_step(c.layers[i].kind.y) : c.march.y);
 			n_spans++;
 		}
 	}
+	// Spans that overlap are marched as one, with all the layers in it
+	int n_joined = min(n_spans, 1);
+	for (int i = 1; i < n_spans; i++) {
+		if (spans[i].x <= spans[n_joined - 1].y) {
+			spans[n_joined - 1].yz = vec2(max(spans[n_joined - 1].y, spans[i].y), min(spans[n_joined - 1].z, spans[i].z));
+		} else {
+			spans[n_joined++] = spans[i];
+		}
+	}
+	n_spans = n_joined;
 	// Cirrus: a sheet at its height
 	float t_cirrus = -1.0;
 	if (c.cirrus.y > 0.0) {
@@ -431,53 +536,71 @@ void main() {
 			if (s == n_spans) {
 				break;
 			}
-			int layer = order[s];
 			float t0 = spans[s].x;
 			float t1 = spans[s].y;
-			float h_floor = c.layers[layer].band.x;
-			float h_span = c.layers[layer].band.y - h_floor;
 			// Jitter by a whole step at the entry distance (steps grow with distance)
-			float t = t0 + dither * max_step * (1.0 + t0 * c.planet.w);
+			float t = t0 + dither * spans[s].z * (1.0 + t0 * c.planet.w);
 			for (; steps_left > 0 && t < t1; steps_left--) {
 				vec3 P = ro + d * t;
 				vec3 oc = o + d * t; // relative to the planet centre
 				float altitude = length(oc) - R;
 				float lod = 1.0 - clamp(t / c.march.w, 0.0, 1.0);
 				float growth = 1.0 + t * c.planet.w;
-				float dens = cloud_density(layer, P, altitude, lod);
 				float step_len = max_step * growth;
-				if (dens > 0.0) {
-					step_len = mix(max_step, min_step, pow(dens, 0.1)) * growth;
-					float sigma = extinction_at(layer, dens);
-					if (sigma > 0.0) {
-						first_hit = min(first_hit, t);
-						vec3 up = oc / length(oc);
-						float h01 = clamp((altitude - h_floor) / h_span, 0.0, 1.0);
-						vec3 S = mix(amb_bottom, amb_top, sqrt(h01));
-						float r_km = length(oc) * 0.001;
-						float powder = mix(1.0, 1.0 - exp(-2.0 * sigma * min_step), c.lighting.w);
-						// Sun: shadow ray through the clouds, sunlight reddened by the air above
-						if (ray_sphere(oc * 0.001, sun, p.radii.x) < 0.0) {
-							vec3 e_sun = transmittance_to_top(r_km, dot(sun, up)) * p.sun_color.xyz;
-							if (dot(e_sun, e_sun) > 1e-12) {
-								S += e_sun * scattered_light(light_optical_depth(oc, P, sun, lod), cos_sun) * powder;
-							}
+				// All the layers here: how much light they take, and how much of the sky's light is in them
+				float sigma = 0.0;
+				float cloud = 0.0; // the share of clouds in sigma, not of veils
+				float sunlit = 0.0; // the share of sigma that the sun lights: falling rain is dull
+				vec3 ambient = vec3(0.0);
+				for (int i = 0; i < count; i++) {
+					vec4 band = c.layers[i].band;
+					if (altitude <= band.x || altitude >= band.y) {
+						continue;
+					}
+					float dens = cloud_density(i, P, altitude, lod);
+					if (dens <= 0.0) {
+						continue;
+					}
+					float si = extinction_at(i, dens);
+					sigma += si;
+					if (c.layers[i].kind.x > 3.5) {
+						step_len = min(step_len, veil_step(si) * growth);
+						sunlit += si * c.layers[i].kind.z;
+						ambient += si * mix(amb_bottom, amb_top, 0.5) * c.layers[i].kind.z;
+					} else {
+						step_len = min(step_len, mix(max_step, min_step, pow(dens, 0.1)) * growth);
+						cloud += si;
+						sunlit += si;
+						ambient += si * mix(amb_bottom, amb_top, sqrt(clamp((altitude - band.x) / (band.y - band.x), 0.0, 1.0)));
+					}
+				}
+				if (sigma > 0.0) {
+					first_hit = min(first_hit, t);
+					vec3 up = oc / length(oc);
+					vec3 S = ambient / sigma;
+					float r_km = length(oc) * 0.001;
+					float powder = mix(1.0, 1.0 - exp(-2.0 * sigma * min_step), c.lighting.w * cloud / sigma);
+					// Sun: shadow ray through the clouds, sunlight reddened by the air above
+					if (ray_sphere(oc * 0.001, sun, p.radii.x) < 0.0) {
+						vec3 e_sun = transmittance_to_top(r_km, dot(sun, up)) * p.sun_color.xyz;
+						if (dot(e_sun, e_sun) > 1e-12) {
+							S += e_sun * scattered_light(light_optical_depth(oc, P, sun, lod), cos_sun) * powder * sunlit / sigma;
 						}
-						if (c.moon.w > 0.0 && ray_sphere(oc * 0.001, moon, p.radii.x) < 0.0) {
-							vec3 e_moon = transmittance_to_top(r_km, dot(moon, up)) * p.sun_color.xyz * c.moon.w;
-							S += e_moon * scattered_light(light_optical_depth(oc, P, moon, lod * 0.5), cos_moon) * powder;
-						}
-						// Energy-conserving integration over the step (Hillaire 2016)
-						float st = exp(-sigma * step_len);
-						L += T * S * (1.0 - st);
-						float absorbed = T * (1.0 - st);
-						weight_sum += absorbed;
-						depth_sum += absorbed * t;
-						T *= st;
-						if (T < 0.01) {
-							T = 0.0;
-							break;
-						}
+					}
+					if (c.moon.w > 0.0 && ray_sphere(oc * 0.001, moon, p.radii.x) < 0.0) {
+						vec3 e_moon = transmittance_to_top(r_km, dot(moon, up)) * p.sun_color.xyz * c.moon.w;
+						S += e_moon * scattered_light(light_optical_depth(oc, P, moon, lod * 0.5), cos_moon) * powder * sunlit / sigma;
+					}
+					// Energy-conserving integration over the step (Hillaire 2016)
+					float st = exp(-sigma * step_len);
+					L += T * S * (1.0 - st);
+					float absorbed = T * (1.0 - st);
+					weight_sum += absorbed;
+					depth_sum += absorbed * t;
+					T *= st;
+					if (T < 0.01) {
+						T = 0.0;
+						break;
 					}
 				}
 				t += step_len;

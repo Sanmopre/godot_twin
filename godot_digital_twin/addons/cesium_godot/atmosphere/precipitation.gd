@@ -44,11 +44,7 @@ const TYPES := {
 	},
 }
 
-@export var type := Type.NONE:
-	set(value):
-		if value != type:
-			type = value
-			_rebuild = true
+@export var type := Type.NONE
 ## 0 = none, 1 = heavy (the fraction of the particles shown).
 @export_range(0.0, 1.0) var intensity := 1.0
 ## Wind speed (m/s) carrying the precipitation.
@@ -64,6 +60,10 @@ const TYPES := {
 ## Used for the camera's ECEF position and the local vertical; found in the tree if unset.
 @export var georeference: CesiumGeoreference
 
+## What falls at a latitude, longitude and height, where that is not the same everywhere (Atmosphere.precipitation_at);
+## not valid: the values above.
+var local := Callable()
+
 var _fields := {} # camera instance id -> _Field
 var _time := 0.0
 var _rebuild := false
@@ -71,6 +71,7 @@ var _rebuild := false
 
 class _Field:
 	var camera: Camera3D
+	var type := Type.NONE
 	var layers: Array[GPUParticles3D] = []
 	var offsets: Array[Vector3] = []
 	var last_ecef := PackedFloat64Array()
@@ -93,7 +94,7 @@ func _process(delta: float) -> void:
 	if _rebuild:
 		_clear()
 		_rebuild = false
-	if type == Type.NONE or intensity <= 0.0:
+	if not local.is_valid() and (type == Type.NONE or intensity <= 0.0):
 		if not _fields.is_empty():
 			_clear()
 		return
@@ -121,25 +122,46 @@ func _process(delta: float) -> void:
 		if shared:
 			continue
 		positions.append(pos)
+		var here := _here(pos)
+		if here.type == Type.NONE or here.intensity <= 0.0:
+			continue
 		var id := camera.get_instance_id()
 		used[id] = true
+		if _fields.has(id) and _fields[id].type != here.type:
+			_free_field(_fields[id])
+			_fields.erase(id)
 		if not _fields.has(id):
-			_fields[id] = _create_field(camera)
-		_update_field(_fields[id], delta)
+			_fields[id] = _create_field(camera, here.type)
+		_update_field(_fields[id], delta, here)
 	for id in _fields.keys():
 		if not used.has(id):
 			_free_field(_fields[id])
 			_fields.erase(id)
 
 
-func _create_field(camera: Camera3D) -> _Field:
+## What falls at a place in the engine.
+func _here(pos: Vector3) -> Dictionary:
+	if local.is_valid() and georeference != null:
+		var ecef := _ecef(pos)
+		var lla := GeoViewCamera.ecef_to_lla(ecef[0], ecef[1], ecef[2])
+		return local.call(lla[0], lla[1], lla[2])
+	return {"type": type, "intensity": intensity, "wind_speed": wind_speed, "wind_direction": wind_from_deg}
+
+
+func _ecef(pos: Vector3) -> PackedFloat64Array:
+	var e := georeference.get_tx_ecef_to_engine().basis.inverse() * pos
+	return PackedFloat64Array([georeference.get_ecef_x() + e.x, georeference.get_ecef_y() + e.y, georeference.get_ecef_z() + e.z])
+
+
+func _create_field(camera: Camera3D, field_type: Type) -> _Field:
 	var field := _Field.new()
 	field.camera = camera
-	var t: Dictionary = TYPES[type]
+	field.type = field_type
+	var t: Dictionary = TYPES[field_type]
 	for far in [false, true]:
 		var count := int((t.far_count if far else t.count) * particle_scale)
 		var particles := GPUParticles3D.new()
-		particles.name = "%s%s_%d" % [Type.keys()[type].capitalize(), "Far" if far else "Near", camera.get_instance_id()]
+		particles.name = "%s%s_%d" % [Type.keys()[field_type].capitalize(), "Far" if far else "Near", camera.get_instance_id()]
 		particles.amount = maxi(count, 1)
 		particles.lifetime = TIME_WRAP * 100.0
 		particles.explosiveness = 1.0
@@ -178,10 +200,10 @@ func _create_field(camera: Camera3D) -> _Field:
 	return field
 
 
-func _update_field(field: _Field, delta: float) -> void:
+func _update_field(field: _Field, delta: float, here: Dictionary) -> void:
 	var camera := field.camera
 	var pos := camera.global_position
-	var t: Dictionary = TYPES[type]
+	var t: Dictionary = TYPES[field.type]
 
 	# Camera displacement since last frame, in engine axes, from its ECEF position
 	var up := Vector3.UP
@@ -190,9 +212,7 @@ func _update_field(field: _Field, delta: float) -> void:
 	var displacement := Vector3.ZERO
 	if georeference != null:
 		var to_engine := georeference.get_tx_ecef_to_engine().basis
-		var e := to_engine.inverse() * pos
-		var ecef := PackedFloat64Array([georeference.get_ecef_x() + e.x, georeference.get_ecef_y() + e.y,
-				georeference.get_ecef_z() + e.z])
+		var ecef := _ecef(pos)
 		if field.last_ecef.size() == 3:
 			displacement = to_engine * Vector3(ecef[0] - field.last_ecef[0], ecef[1] - field.last_ecef[1],
 					ecef[2] - field.last_ecef[2])
@@ -212,8 +232,8 @@ func _update_field(field: _Field, delta: float) -> void:
 		field.velocity = field.velocity.lerp(displacement / delta, clampf(delta * 10.0, 0.0, 1.0))
 
 	# Wind blows from `wind_from_deg`, towards the opposite direction
-	var from := deg_to_rad(wind_from_deg)
-	var wind := -(east * sin(from) + north * cos(from)) * wind_speed
+	var from := deg_to_rad(here.wind_direction)
+	var wind := -(east * sin(from) + north * cos(from)) * float(here.wind_speed)
 	var fall_velocity := -up * float(t.fall_speed) + wind
 
 	for i in field.layers.size():
@@ -230,7 +250,7 @@ func _update_field(field: _Field, delta: float) -> void:
 		material.set_shader_parameter(&"fall_velocity", fall_velocity)
 		material.set_shader_parameter(&"camera_velocity", field.velocity)
 		material.set_shader_parameter(&"up", up)
-		material.set_shader_parameter(&"density", intensity)
+		material.set_shader_parameter(&"density", here.intensity)
 
 
 func _free_field(field: _Field) -> void:

@@ -20,6 +20,8 @@ const GLOBALS := {
 	&"ground_weather_frame": RenderingServer.GLOBAL_VAR_TYPE_MAT4,
 	&"ground_weather_earth": RenderingServer.GLOBAL_VAR_TYPE_MAT4,
 	&"ground_weather_map": RenderingServer.GLOBAL_VAR_TYPE_SAMPLER2D,
+	&"ground_weather_places": RenderingServer.GLOBAL_VAR_TYPE_MAT4,
+	&"ground_weather_stores": RenderingServer.GLOBAL_VAR_TYPE_MAT4,
 	&"ground_weather_noise": RenderingServer.GLOBAL_VAR_TYPE_SAMPLER3D,
 }
 
@@ -84,11 +86,35 @@ global uniform vec4 ground_weather;       // film of water 0..1, puddles 0..1, s
 global uniform vec4 ground_weather_rain;  // xyz: where the rain comes from (world), length: how hard; w: time (s)
 global uniform mat4 ground_weather_frame; // world -> map (x, z: 0..1, y: height)
 global uniform mat4 ground_weather_earth; // world -> coordinates fixed to the Earth, for the noise
+global uniform mat4 ground_weather_places; // up to 4 places of their own: middle (world x, z), half sizes; 0: none
+global uniform mat4 ground_weather_stores; // each: film, puddles, snow as above, width of the border (below 0: a rectangle)
 global uniform sampler2D ground_weather_map : filter_linear, repeat_disable;
 global uniform sampler3D ground_weather_noise : filter_linear, repeat_enable;
 
 vec3 gw_up(vec3 p) {
 	return normalize(p + vec3(0.0, 6371000.0, 0.0));
+}
+
+// Film of water, puddles and snow (m) at a place under the open sky
+vec3 gw_here(vec3 p) {
+	vec3 now = ground_weather.xyz;
+	for (int i = 0; i < 4; i++) {
+		vec4 place = ground_weather_places[i];
+		if (place.z <= 0.0) {
+			break;
+		}
+		vec4 store = ground_weather_stores[i];
+		vec2 q = abs(p.xz - place.xy);
+		float inside = store.w > 0.0 ? (1.0 - length(q / place.zw)) * min(place.z, place.w) : min(place.z - q.x, place.w - q.y);
+		float share = smoothstep(0.0, abs(store.w), inside);
+		if (share > 0.0 && share < 1.0) {
+			// An uneven border, kilometres wide. A little snow is as white as much of it: it has to end sooner.
+			float uneven = textureLod(ground_weather_noise, vec3((p.xz - place.xy) / 9000.0, 0.5), 0.0).g;
+			share = clamp(share + (uneven - 0.5) * 2.5 * share * (1.0 - share), 0.0, 1.0);
+		}
+		now = mix(now, store.xyz, vec3(share, share, share * share * share * share));
+	}
+	return now;
 }
 
 // Share of the open sky's rain and snow that falls on a place: what lies higher shelters it, with a soft edge
@@ -117,10 +143,10 @@ float gw_open(vec3 p, vec3 n, out float hollow) {
 	return mix(1.0, open, inside);
 }
 
-// Snow on a place: 0..1. noise: r wide, g small
-float gw_snow(vec3 n, float up, float open, vec2 noise, float share) {
+// Snow on a place: 0..1. snow: its depth (m) under the open sky; noise: r wide, g small
+float gw_snow(float snow, vec3 n, float up, float open, vec2 noise, float share) {
 	float lies = smoothstep(0.35, 0.8, up + (noise.g - 0.5) * 0.25);
-	float depth = ground_weather.z * open * lies * share;
+	float depth = snow * open * lies * share;
 	// The first centimetres lie in patches
 	return smoothstep(0.0, 0.16, depth / 0.009 - (noise.r * 0.55 + noise.g * 0.45) * 1.25);
 }
@@ -164,7 +190,8 @@ const _TAIL := """
 		// Differences between pixels have to be taken outside of any branch
 		vec3 gw_p = (INV_VIEW_MATRIX * vec4(VERTEX, 1.0)).xyz;
 		float gw_pixel = max(length(dFdx(VERTEX)), length(dFdy(VERTEX)));
-		if (max(ground_weather.x, max(ground_weather.y, ground_weather.z)) > 0.001) {
+		vec3 gw_now = gw_here(gw_p);
+		if (max(gw_now.x, max(gw_now.y, gw_now.z)) > 0.001) {
 			mat3 gw_view = mat3(VIEW_MATRIX);
 			vec3 gw_n = normalize(mat3(INV_VIEW_MATRIX) * NORMAL);
 			vec3 gw_top = gw_up(gw_p);
@@ -181,7 +208,7 @@ const _TAIL := """
 			gw_fine = mix(gw_fine, vec4(0.5), smoothstep(0.04, 0.25, gw_pixel));
 			gw_grain = mix(gw_grain, vec4(0.5), smoothstep(0.01, 0.06, gw_pixel));
 
-			float gw_white = gw_snow(gw_n, gw_level, gw_free, vec2(gw_mid.r * 0.6 + gw_wide.g * 0.4, gw_fine.g * 0.6 + gw_grain.g * 0.4), ground_weather_kind.x);
+			float gw_white = gw_snow(gw_now.z, gw_n, gw_level, gw_free, vec2(gw_mid.r * 0.6 + gw_wide.g * 0.4, gw_fine.g * 0.6 + gw_grain.g * 0.4), ground_weather_kind.x);
 
 			// Water: a film on all that the rain reaches; walls get little of it, more on the side of the wind, in streaks
 			vec3 gw_from = ground_weather_rain.xyz;
@@ -190,17 +217,17 @@ const _TAIL := """
 			float gw_reach = mix(gw_wall, 1.0, smoothstep(0.1, 0.6, gw_level));
 			// Splashes and drips carry some of it to the edge of dry places
 			float gw_film = smoothstep(0.0, 0.7, gw_free) * gw_reach;
-			gw_film = smoothstep(0.0, 1.0, ground_weather.x * gw_film * 1.9 - (gw_mid.b * 0.5 + gw_fine.b * 0.4) * (1.0 - ground_weather.x * gw_film * 0.8));
+			gw_film = smoothstep(0.0, 1.0, gw_now.x * gw_film * 1.9 - (gw_mid.b * 0.5 + gw_fine.b * 0.4) * (1.0 - gw_now.x * gw_film * 0.8));
 			// Drying ground stays dark longest where it is low
-			gw_film = max(gw_film, smoothstep(0.0, 0.02, gw_hollow) * smoothstep(0.02, 0.3, ground_weather.y) * gw_free * 0.8);
+			gw_film = max(gw_film, smoothstep(0.0, 0.02, gw_hollow) * smoothstep(0.02, 0.3, gw_now.y) * gw_free * 0.8);
 			gw_film *= ground_weather_kind.z;
 
 			// Puddles: on flat ground, where it is lower than around, with ragged edges
 			float gw_pool = 0.0;
 			float gw_flat = smoothstep(0.985, 0.997, gw_level) * step(0.01, ground_weather_kind.y) * smoothstep(0.3, 0.9, gw_free);
-			if (ground_weather.y > 0.001 && gw_flat > 0.0) {
+			if (gw_now.y > 0.001 && gw_flat > 0.0) {
 				float low = clamp(gw_hollow * 22.0, -0.6, 0.55) + (gw_wide.r - 0.5) * 0.7 + (gw_mid.g - 0.5) * 0.9 + (gw_fine.r - 0.5) * 0.16;
-				float shore = mix(0.85, 0.38, sqrt(ground_weather.y)) + (1.0 - ground_weather_kind.y) * 0.25;
+				float shore = mix(0.85, 0.38, sqrt(gw_now.y)) + (1.0 - ground_weather_kind.y) * 0.25;
 				gw_pool = smoothstep(shore, shore + 0.07 + gw_pixel * 0.2, low) * gw_flat;
 				gw_film = max(gw_film, smoothstep(shore - 0.25, shore, low) * gw_flat);
 			}
@@ -234,8 +261,8 @@ const _TAIL := """
 			if (gw_white > 0.0) {
 				// Settled, not even: it is a little lower here, a little higher there; and grey while it melts
 				vec3 gw_bumps = (gw_mid.rgb - 0.5) * 0.35 + (gw_fine.rgb - 0.5) * 0.5 + (gw_grain.rgb - 0.5) * 0.5;
-				vec3 gw_lying = normalize(gw_n + gw_bumps * min(ground_weather.z * 20.0, 1.0));
-				float gw_melting = ground_weather.x * 0.7 + 0.3 * ground_weather.y;
+				vec3 gw_lying = normalize(gw_n + gw_bumps * min(gw_now.z * 20.0, 1.0));
+				float gw_melting = gw_now.x * 0.7 + 0.3 * gw_now.y;
 				vec3 gw_colour = mix(vec3(0.89, 0.90, 0.92), vec3(0.50, 0.52, 0.54), gw_melting * (0.45 + 0.55 * gw_fine.r)) * (0.87 + 0.12 * gw_mid.b + 0.08 * gw_fine.a + 0.06 * gw_grain.a);
 				ALBEDO = mix(ALBEDO, gw_colour, gw_white);
 				ROUGHNESS = mix(ROUGHNESS, mix(0.85, 0.45, gw_melting), gw_white);
