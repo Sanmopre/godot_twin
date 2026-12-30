@@ -160,6 +160,11 @@ static func register_globals() -> void:
 		RenderingServer.global_shader_parameter_add(key, Shaders.GLOBALS[key], value)
 
 
+## The noise of the global uniforms, for others that need one (PlantWind).
+static func noise_texture() -> Texture3D:
+	return _noise
+
+
 ## Four different noises that repeat without a seam; the same on every computer.
 static func _make_noise() -> ImageTexture3D:
 	const N := 64

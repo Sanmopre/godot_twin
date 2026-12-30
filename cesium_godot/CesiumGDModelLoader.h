@@ -90,6 +90,9 @@ struct TileSurfaceData {
 	/// Light materials that behave (TileMaterialData::behaves) and light sprites: the up direction (away from the Earth)
 	/// at each vertex, 3 floats. Goes to CUSTOM0.
 	PackedFloat32Array ups;
+	/// Plants that move in the wind (TilePlants): the foot of the plant each vertex belongs to, in the axes of the vertices,
+	/// and its height (below 0: stalks without wood), as 4 half floats. Goes to CUSTOM1. Empty: it stands still.
+	PackedByteArray feet;
 	/// glTF material extras.shadow_only: drawn into the shadow maps and nowhere else, and no part of the ray and collision
 	/// data. It stands in for surfaces with extras.shadow_stand_in, which then cast no shadow of their own.
 	bool shadowOnly = false;
@@ -157,6 +160,10 @@ struct TileMaterialData {
 	/// (an id of the tileset's materials.json, e.g. "asphalt"), for sensor simulations. Kept on the Godot material
 	/// as meta "surface_material".
 	std::string surfaceMaterial;
+	/// Part of a plant that moves in the wind, by the name of its material (TilePlants::kind_of). Kept as meta "plant" on the
+	/// material of the surfaces that know where their plant stands.
+	enum Plant { PLANT_NONE = 0, PLANT_WOOD = 1, PLANT_LEAVES = 2 };
+	Plant plant = PLANT_NONE;
 	/// glTF material extras.landcover_class_texture (a texture index): a per-texel land-cover class map (terrain),
 	/// kept on the Godot material as meta "landcover_class_texture" (an L8 texture: class id = value x 255).
 	int32_t classImage = -1;

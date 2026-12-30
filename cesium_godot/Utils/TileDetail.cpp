@@ -37,9 +37,10 @@ bool casts(const TileSurfaceData& surface, const std::vector<TileMaterialData>& 
 			(material == nullptr || (material->castShadows && !material->shadowOnly && !material->rayOnly && !material->water && material->alphaMode != 2));
 }
 
+/// Casts its own shape: a picture cuts it out, or the wind bends it (the trunk's shadow moves with the one of its leaves).
 bool is_cutout(const TileSurfaceData& surface, const std::vector<TileMaterialData>& materials) {
 	const TileMaterialData* material = material_of(surface, materials);
-	return material != nullptr && material->alphaMode == 1;
+	return !surface.feet.is_empty() || (material != nullptr && material->alphaMode == 1);
 }
 
 /// The indices in the order that suits the graphics card's vertex cache.
@@ -337,6 +338,7 @@ bool TileDetail::add_shapes(const ShadowShapes& shapes, std::vector<TileSurfaceD
 			cutout.uv0 = surface.uv0;
 			cutout.hasColors = surface.hasColors; // (their alpha counts)
 			cutout.colors = surface.colors;
+			cutout.feet = surface.feet;
 			added.push_back(std::move(cutout));
 		}
 	}

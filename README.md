@@ -82,11 +82,13 @@ godot --headless --path . --script res://tests/test_shadow_shapes.gd # merged, s
 godot --headless --path . --script res://tests/test_lod_fade.gd    # soft changes between levels of detail
 godot --path . --audio-driver Dummy --resolution 64x64 --script res://tests/test_bounced_light.gd    # bounced light (needs a window)
 godot --headless --path . --script res://tests/test_night_lamps.gd  # street lamps at night
+godot --headless --path . --script res://tests/test_night_windows.gd  # lit windows of facade pictures, not of dark bricks
 godot --headless --path . --script res://tests/test_flood_lights.gd  # floodlights of an apron
 godot --headless --path . --script res://tests/test_packed_pieces.gd  # pieces shared by tiles, in packed files
 godot --headless --path . --script res://tests/test_tile_buildings.gd  # which building a ray hits, damaged buildings
 godot --headless --path . --script res://tests/test_beach_map.gd  # reading the sand from a terrain tile
 godot --headless --path . --script res://tests/test_shadow_stand_in.gd  # simple trees cast the shadows of detailed ones
+godot --path . --audio-driver Dummy --resolution 320x320 --script res://tests/test_plant_wind.gd    # trees and crops in the wind
 godot --headless --path . --script res://tests/test_eye_adaptation.gd  # brightness does not flicker with slow frames
 godot --path . res://scenes/multiview_demo.tscn                     # multi-view demo
 ```
@@ -401,6 +403,19 @@ camera's ECEF displacement, so the floating origin does not drag them.
   described there can add its own.
 
 Test: `test_ground_weather.gd` in `test_project/tests` (needs a window or xvfb).
+
+**PlantWind** (`atmosphere`, `georeference`, `tileset`) moves the trees and crops of the tiles in the Atmosphere's wind: trunks lean and swing, boughs
+rise and fall, leaves flutter, gusts travel through the streets and run over the fields.
+
+- `breeze` (2 m/s) is the least wind the plants feel, `strength` scales the movement, and they follow a change of the wind within `easing` seconds;
+- it also works on tilesets made before it. While a tile loads, the loader (`Utils/TilePlants`) takes the plants by the names of their materials
+  (`Bark_*`, `Foliage_*`, `crop_*`, `tree`...) and finds where each stands: an instanced model at its origin, trees merged into the mesh of the tile
+  by their trunks. The foot and the height go to `CUSTOM1`, and the material gets the meta `plant` (1 wood, 2 leaves);
+- the movement depends on the place in the plant at rest and on nothing else, so leaves stay on their boughs and shadows under their
+  trees, also where a simpler tree casts them. Set `shared_time` every frame for the same movement on several computers;
+- not moved: the pictures of trees from about 170 m on, hedges and potted plants. Rays, line of sight and collision shapes know the plants at rest.
+
+Test: `test_plant_wind.gd` (its pictures need a window or xvfb).
 
 ### Places with a weather of their own
 
