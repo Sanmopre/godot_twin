@@ -295,6 +295,12 @@ Besides the place, a hit has the `node` and `surface`, and what the tile knows a
 - `feature`: the properties of the feature hit (`EXT_mesh_features` or `EXT_instance_features` with `EXT_structural_metadata`), e.g. a
   building's `ref`, `name` and `height`.
 
+### Walls with windows in their picture
+
+Material extras `facade`, eight numbers, say how the windows lie in a picture of a wall: bays and storeys in one repeat, sill and head (shares of a
+storey), width (share of a bay), metres across and up, and the kind (0 homes, 1 offices, 2 halls). The loader does nothing with them but hand them on as the
+material's meta `facade` (a `PackedFloat32Array`), so that a client can light single windows or draw rooms behind them.
+
 ### Anywhere: TerrainQueryLayer
 
 `raycast` only knows the tiles shown now. A tileset may also have a **query layer**: a folder `query/` with the ground,
