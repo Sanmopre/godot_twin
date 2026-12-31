@@ -131,6 +131,13 @@ public:
 			if (!materialData.surfaceMaterial.empty()) {
 				material->set_meta("surface_material", String::utf8(materialData.surfaceMaterial.c_str()));
 			}
+			if (!materialData.facade.empty()) {
+				PackedFloat32Array facade;
+				for (float value : materialData.facade) {
+					facade.push_back(value);
+				}
+				material->set_meta("facade", facade);
+			}
 			if (plant) {
 				material->set_meta("plant", static_cast<int32_t>(materialData.plant));
 			}
@@ -229,6 +236,9 @@ public:
 		append(m.lightGroup.size());
 		key.append(m.lightGroup);
 		append(m.litShare);
+		for (float value : m.facade) {
+			append(value);
+		}
 		append(m.unlit);
 		append(m.alphaMode);
 		append(m.alphaCutoff);
