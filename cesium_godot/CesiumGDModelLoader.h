@@ -168,6 +168,9 @@ struct TileMaterialData {
 	/// material of the surfaces that know where their plant stands.
 	enum Plant { PLANT_NONE = 0, PLANT_WOOD = 1, PLANT_LEAVES = 2 };
 	Plant plant = PLANT_NONE;
+	/// The name of the glTF material of anything that grows (surface material vegetation, grass or soil, or `plant`), in lower
+	/// case, e.g. "foliage_oak", "crop_field_wheat". Kept as meta "plant_name": what a client does with a season depends on it.
+	std::string plantName;
 	/// glTF material extras.landcover_class_texture (a texture index): a per-texel land-cover class map (terrain),
 	/// kept on the Godot material as meta "landcover_class_texture" (an L8 texture: class id = value x 255).
 	int32_t classImage = -1;

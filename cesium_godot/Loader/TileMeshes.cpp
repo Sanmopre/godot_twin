@@ -120,7 +120,8 @@ public:
 		texture(materialData.classImage);
 
 		plant = plant && materialData.plant != TileMaterialData::PLANT_NONE;
-		const std::string key = material_key(materialData, hasColors, normalMap, forceUnshaded) + (plant ? "|plant" + std::to_string(materialData.plant) : "");
+		const std::string key = material_key(materialData, hasColors, normalMap, forceUnshaded) + (plant ? "|plant" + std::to_string(materialData.plant) : "") +
+				(materialData.plantName.empty() ? "" : "|name:" + materialData.plantName);
 		Ref<StandardMaterial3D> material = m_cache.acquire(key);
 		if (material.is_null()) {
 			material = create_material(materialData, hasColors, normalMap, m_textures);
@@ -137,6 +138,9 @@ public:
 			}
 			if (plant) {
 				material->set_meta("plant", static_cast<int32_t>(materialData.plant));
+			}
+			if (!materialData.plantName.empty()) {
+				material->set_meta("plant_name", String::utf8(materialData.plantName.c_str()));
 			}
 			if (materialData.classImage >= 0 && materialData.classImage < static_cast<int32_t>(m_textures.size()) &&
 					m_textures[materialData.classImage].is_valid()) {
