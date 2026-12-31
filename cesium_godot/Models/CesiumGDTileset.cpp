@@ -516,7 +516,19 @@ void Cesium3DTileset::update_hidden_features()
 			}
 		}
 		for (TileRebuild& rebuild : this->m_rebuilds) {
-			std::unique_ptr<TileBuildData> data = rebuild.data.get();
+			// A worker that failed (out of memory, a broken tile) hands over its exception here: the tile then keeps what it
+			// shows, and the other tiles still change
+			std::unique_ptr<TileBuildData> data;
+			try {
+				data = rebuild.data.get();
+			} catch (const std::exception& e) {
+				ERR_PRINT(String("Cesium3DTileset: a tile could not be built again: ") + e.what());
+			} catch (...) {
+				ERR_PRINT("Cesium3DTileset: a tile could not be built again");
+			}
+			if (data == nullptr) {
+				continue;
+			}
 			TileRenderResources* resources = resources_of(*rebuild.tile);
 			Cesium3DTile* before = GodotPrepareRenderResources::get_tile_node(resources);
 			if (before == nullptr) {

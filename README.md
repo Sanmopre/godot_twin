@@ -331,12 +331,6 @@ asked for (`companion_added`; GeoViews loads it for the cameras of the tileset),
 `Cesium3DTileset.hidden_features`: the values of `hidden_features_property` (`"ref"`) that tiles do not show, nor cast shadows or meet rays with. The
 loaded tiles are built again on the workers and change over together, in the same frame as the new building appears.
 
-## Road traffic (optional module)
-
-`traffic/` builds a separate extension, `addons/twin_traffic` (`TrafficSimulation`): visual-only cars and
-pedestrians on the tileset's roads inside a circle, simulated by SUMO, offline. It is not part of the core build and
-can be deleted. See [traffic/README.md](traffic/README.md).
-
 ## Development notes
 
 - The repository keeps LF line endings in the working tree (`.gitattributes`), so Godot re-imports do not show up as
