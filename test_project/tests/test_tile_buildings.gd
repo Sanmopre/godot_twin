@@ -80,6 +80,13 @@ func _run() -> void:
 	_check(near.size() == 1 and near[0].ref == "a" and absf(near[0].distance - 5.0) < 0.2, "the buildings near a place: %s" % [near])
 	_check(_instances() == 2 and _triangles() == 24, "both are drawn, with their pieces")
 
+	var walls: Array[Node] = _tile(_tileset).find_children("*", "MeshInstance3D", true, false)
+	if _tile(_tileset) is MeshInstance3D:
+		walls.append(_tile(_tileset))
+	var layouts := walls.filter(func(w): return w.mesh != null and w.mesh.get_surface_count() > 0).map(
+			func(w): return w.mesh.surface_get_material(0).get_meta(&"facade", PackedFloat32Array()))
+	_check(layouts.has(PackedFloat32Array([2, 3, 0.25, 0.75, 0.5, 6, 9, 1])), "and how the windows lie in the picture of its wall")
+
 	print("== another state")
 	_check(buildings.set_state("a", "gone") != "" and buildings.set_state("x", "collapsed") != "", "unknown states and buildings are refused")
 	_check(buildings.set_state("b", "collapsed") != "", "a building without other states too")
@@ -240,7 +247,7 @@ func _gltf(blocks: Array, pieces: bool) -> Dictionary:
 	var gltf := {"asset": {"version": "2.0"}, "extensionsUsed": ["EXT_mesh_features", "EXT_structural_metadata", "EXT_mesh_gpu_instancing", "EXT_instance_features"],
 		"scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
 		"meshes": [{"primitives": [{"attributes": {"POSITION": 0, "_FEATURE_ID_0": 1}, "indices": 2, "material": 0, "extensions": {"EXT_mesh_features": {"featureIds": feature}}}]}],
-		"materials": [{"extras": {"surface_material": "brick"}}], "accessors": accessors, "bufferViews": views,
+		"materials": [{"extras": {"surface_material": "brick", "facade": [2, 3, 0.25, 0.75, 0.5, 6, 9, 1]}}], "accessors": accessors, "bufferViews": views,
 		"extensions": {"EXT_structural_metadata": {"schema": {"id": "s", "classes": {"building": {"properties": {"ref": {"type": "STRING"}, "name": {"type": "STRING"},
 			"height": {"type": "SCALAR", "componentType": "FLOAT32"}}}}}, "propertyTables": [{"class": "building", "count": 2, "properties": columns}]}}}
 	if pieces:

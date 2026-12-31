@@ -42,7 +42,7 @@ Ref<Image> small_picture(const Ref<Image>& picture) {
 
 bool is_facade(const TileMaterialData& material) {
 	return material.baseColorImage >= 0 && material.alphaMode != 2 && // (blended: grime on a wall)
-			(material.surfaceMaterial == "plaster" || material.surfaceMaterial == "stone" || material.surfaceMaterial == "brick");
+			(!material.facade.empty() || material.surfaceMaterial == "plaster" || material.surfaceMaterial == "stone" || material.surfaceMaterial == "brick");
 }
 
 bool is_lamp(const std::string& surfaceMaterial) {

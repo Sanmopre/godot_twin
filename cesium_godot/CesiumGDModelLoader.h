@@ -164,6 +164,10 @@ struct TileMaterialData {
 	/// (an id of the tileset's materials.json, e.g. "asphalt"), for sensor simulations. Kept on the Godot material
 	/// as meta "surface_material".
 	std::string surfaceMaterial;
+	/// glTF material extras.facade: how the windows lie in a picture of a wall, for whoever wants to put rooms behind the glass
+	/// or light them: [bays, storeys, sill, head, width, metres across, metres up, kind]. Bays and storeys are those of one repeat of the picture; sill
+	/// and head are shares of a storey, width is a share of a bay; kind is 0 for homes, 1 for offices, 2 for halls. Kept as meta "facade" (a PackedFloat32Array); empty: not such a wall.
+	std::vector<float> facade;
 	/// Part of a plant that moves in the wind, by the name of its material (TilePlants::kind_of). Kept as meta "plant" on the
 	/// material of the surfaces that know where their plant stands.
 	enum Plant { PLANT_NONE = 0, PLANT_WOOD = 1, PLANT_LEAVES = 2 };
