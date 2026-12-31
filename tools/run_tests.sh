@@ -20,6 +20,7 @@ TESTS=(
   "test_tile_buildings:headless:"
   "test_tileset_changes:headless:"
   "test_shadow_stand_in:headless:"
+  "test_motion:headless:"
   "test_geo_camera_zoom:headless:"
   "test_web_tileset:headless:"
   "test_light_groups:window:"
