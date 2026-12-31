@@ -295,6 +295,10 @@ Besides the place, a hit has the `node` and `surface`, and what the tile knows a
 - `feature`: the properties of the feature hit (`EXT_mesh_features` or `EXT_instance_features` with `EXT_structural_metadata`), e.g. a
   building's `ref`, `name` and `height`.
 
+What grows carries more on its materials, for a client that moves it in the wind or changes it with the seasons: the meta
+`plant` (1 wood, 2 leaves; the foot of each plant is in `CUSTOM1`), and `plant_name`, the name of the glTF material in lower case,
+such as `foliage_oak`, for all vegetation, grass and soil.
+
 ### Walls with windows in their picture
 
 Material extras `facade`, eight numbers, say how the windows lie in a picture of a wall: bays and storeys in one repeat, sill and head (shares of a

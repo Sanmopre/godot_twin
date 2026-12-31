@@ -2,6 +2,9 @@
 
 #include "Utils/TilePlants.h"
 
+#include <algorithm>
+#include <cctype>
+
 namespace tile_loader {
 
 namespace {
@@ -157,6 +160,12 @@ TileMaterialData extract_material(const Model& model, const CesiumGltf::Material
 			result.surfaceMaterial = surfaceIt->second.getString();
 			break;
 		}
+	}
+	if (result.plant != TileMaterialData::PLANT_NONE || result.surfaceMaterial == "vegetation" || result.surfaceMaterial == "grass" ||
+			result.surfaceMaterial == "soil") {
+		result.plantName = material.name;
+		std::transform(result.plantName.begin(), result.plantName.end(), result.plantName.begin(),
+				[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 	}
 	auto classIt = material.extras.find("landcover_class_texture");
 	if (classIt != material.extras.end() && classIt->second.isNumber()) {
