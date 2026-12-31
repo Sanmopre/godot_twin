@@ -15,6 +15,7 @@ TESTS=(
   "test_globe_maths:headless:"
   "test_multiview:headless:"
   "test_shadow_shapes:headless:"
+  "test_slivers:headless:"
   "test_lod_fade:headless:"
   "test_packed_pieces:headless:"
   "test_tile_buildings:headless:"
