@@ -120,12 +120,12 @@ func _add_materials(node: GeometryInstance3D) -> void:
 			add_material((node as MeshInstance3D).get_surface_override_material(s))
 
 
-## `material` gets the users' code (a lit StandardMaterial3D or a plant's; others are left as they are).
+## `material` gets the users' code (a lit StandardMaterial3D, or one of a thing that moves; others are left as they are).
 func add_material(material: Material) -> void:
 	var m := material as BaseMaterial3D
-	# (what only casts the shadows of plants is unlit, and moves)
+	# (what only casts the shadows of plants, flags and the like is unlit, and moves)
 	if m == null or _materials.has(m.get_instance_id()) \
-			or (m.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED and not m.has_meta(&"plant")):
+			or (m.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED and not m.has_meta(&"plant") and not m.has_meta(&"motion")):
 		return
 	var entry := {"ref": weakref(m), "state": -1, "patched": false}
 	_materials[m.get_instance_id()] = entry

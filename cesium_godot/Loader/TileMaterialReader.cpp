@@ -161,6 +161,17 @@ TileMaterialData extract_material(const Model& model, const CesiumGltf::Material
 			break;
 		}
 	}
+	auto motionIt = material.extras.find("motion");
+	if (motionIt != material.extras.end() && motionIt->second.isString()) {
+		result.motion = motionIt->second.getString();
+		auto valuesIt = material.extras.find("motion_values");
+		if (valuesIt != material.extras.end() && valuesIt->second.isArray()) {
+			const CesiumUtility::JsonValue::Array& values = valuesIt->second.getArray();
+			for (size_t i = 0; i < values.size() && i < 4; i++) {
+				result.motionValues[static_cast<int>(i)] = static_cast<float>(values[i].getSafeNumberOrDefault<double>(0.0));
+			}
+		}
+	}
 	if (result.plant != TileMaterialData::PLANT_NONE || result.surfaceMaterial == "vegetation" || result.surfaceMaterial == "grass" ||
 			result.surfaceMaterial == "soil") {
 		result.plantName = material.name;

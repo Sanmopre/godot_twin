@@ -37,10 +37,16 @@ bool casts(const TileSurfaceData& surface, const std::vector<TileMaterialData>& 
 			(material == nullptr || (material->castShadows && !material->shadowOnly && !material->rayOnly && !material->water && material->alphaMode != 2));
 }
 
-/// Casts its own shape: a picture cuts it out, or the wind bends it (the trunk's shadow moves with the one of its leaves).
+/// Whether its vertices move (extras.motion); lamps that change, rippling water and the mouths of chimneys stay where they are.
+bool moves(const TileMaterialData* material) {
+	return material != nullptr && !material->motion.empty() && material->motion != "signal" && material->motion != "ripples" &&
+			material->motion != "smoke" && material->motion != "steam";
+}
+
+/// Casts its own shape: a picture cuts it out, or it moves (the trunk's shadow bends with the one of its leaves).
 bool is_cutout(const TileSurfaceData& surface, const std::vector<TileMaterialData>& materials) {
 	const TileMaterialData* material = material_of(surface, materials);
-	return !surface.feet.is_empty() || (material != nullptr && material->alphaMode == 1);
+	return !surface.feet.is_empty() || (material != nullptr && material->alphaMode == 1) || moves(material);
 }
 
 /// The indices in the order that suits the graphics card's vertex cache.

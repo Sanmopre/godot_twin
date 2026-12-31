@@ -132,6 +132,10 @@ public:
 			if (!materialData.surfaceMaterial.empty()) {
 				material->set_meta("surface_material", String::utf8(materialData.surfaceMaterial.c_str()));
 			}
+			if (!materialData.motion.empty()) {
+				material->set_meta("motion", String::utf8(materialData.motion.c_str()));
+				material->set_meta("motion_values", materialData.motionValues);
+			}
 			if (!materialData.facade.empty()) {
 				PackedFloat32Array facade;
 				for (float value : materialData.facade) {
@@ -250,6 +254,12 @@ public:
 		append(hasColors);
 		append(forceUnshaded);
 		append(image_identity(m.classImage));
+		if (!m.motion.empty()) {
+			for (int i = 0; i < 4; i++) {
+				append(m.motionValues[i]);
+			}
+			key += "|motion:" + m.motion;
+		}
 		key += "|" + m.surfaceMaterial;
 		return key;
 	}
@@ -475,6 +485,9 @@ std::vector<Ref<MultiMesh>> CesiumGDModelLoader::create_instanced_multimeshes(co
 					mesh->add_surface_from_arrays(surface->primitiveType, surface_arrays(*surface), TypedArray<Array>(), surface_levels(*surface), surface_format(*surface));
 					mesh->surface_set_material(mesh->get_surface_count() - 1, materials[m++]);
 					note_lights(mesh, *surface);
+					if (materials[m - 1]->has_meta("motion")) {
+						mesh->set_meta("moves", true);
+					}
 				}
 				cache.insert(key, mesh);
 			}
@@ -501,8 +514,9 @@ std::vector<Ref<MultiMesh>> CesiumGDModelLoader::create_instanced_multimeshes(co
 			// The bounds before the buffer: without them set_buffer computes them over every instance
 			multimesh->set_custom_aabb(cell.aabb);
 			multimesh->set_buffer(cell.transforms);
-			if (prototype.mesh->has_meta("lamps")) {
-				multimesh->set_meta("transforms", cell.transforms); // for NightLights: the buffer comes back from the graphics card
+			if (prototype.mesh->has_meta("lamps") || prototype.mesh->has_meta("moves")) {
+				// For NightLights and for what moves: the buffer comes back from the graphics card
+				multimesh->set_meta("transforms", cell.transforms);
 			}
 			result.push_back(multimesh);
 			if (castShadows != nullptr) {

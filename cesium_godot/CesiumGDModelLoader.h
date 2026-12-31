@@ -150,6 +150,10 @@ struct TileMaterialData {
 	float lightIntensity = 1.0f;
 	/// extras.light_hours: 0 always, 1 "night", 2 "day".
 	int32_t lightHours = 0;
+	/// glTF material extras.motion: how the surface moves by itself ("rotor", "flag", "smoke" ...), and up to four numbers for it
+	/// (extras.motion_values). The loader moves nothing: kept as metas "motion" and "motion_values" for whoever does.
+	std::string motion;
+	Vector4 motionValues;
 	/// Whether its look depends on the viewer or the time: drawn by the lamp shader instead of a StandardMaterial3D.
 	bool behaves() const { return light && (lightBeam.x > 0.0f || lightTwoColours || lightFlash.x > 0.0f); }
 	/// glTF material extras.lit_share (0..1): a window with somebody at home, whose emission (its lit room) shows at

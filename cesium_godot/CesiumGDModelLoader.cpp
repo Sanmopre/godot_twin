@@ -115,7 +115,7 @@ void add_detail(PrototypeData& prototype, std::vector<TileMaterialData>& materia
 		key += "|" + std::to_string(surface.indices.size());
 		if (surface.materialIndex >= 0) {
 			const TileMaterialData& m = materials[surface.materialIndex];
-			key += "a" + std::to_string(m.alphaMode) + (m.castShadows ? "c" : "") + (m.shadowOnly ? "o" : "") + (m.doubleSided || m.behaves() ? "d" : "") + (m.light ? "l" : "") + (surface.feet.is_empty() ? "" : "p");
+			key += "a" + std::to_string(m.alphaMode) + (m.castShadows ? "c" : "") + (m.shadowOnly ? "o" : "") + (m.doubleSided || m.behaves() ? "d" : "") + (m.light ? "l" : "") + (m.motion.empty() ? "" : "m" + m.motion) + (surface.feet.is_empty() ? "" : "p");
 		}
 	}
 	const std::shared_ptr<const TileDetail> detail = options.detailCache != nullptr ? options.detailCache->get(key, make) : std::make_shared<const TileDetail>(make());
