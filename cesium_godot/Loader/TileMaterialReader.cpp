@@ -152,6 +152,7 @@ TileMaterialData extract_material(const Model& model, const CesiumGltf::Material
 	if (litIt != material.extras.end() && litIt->second.isNumber()) {
 		result.litShare = static_cast<float>(litIt->second.getSafeNumberOrDefault<double>(-1.0));
 	}
+	result.facade = extras_numbers(material, "facade", 8);
 	// "surface_material"; tilesets written before the tiler's rename call it "spain_material"
 	for (const char* key : {"surface_material", "spain_material"}) {
 		auto surfaceIt = material.extras.find(key);
