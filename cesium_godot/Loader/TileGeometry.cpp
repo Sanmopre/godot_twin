@@ -1,5 +1,7 @@
 #include "Loader/TileGeometry.h"
 
+#include "Loader/TileSlivers.h"
+
 namespace tile_loader {
 
 namespace {
@@ -323,6 +325,10 @@ void bake_primitive(const Model& model, const MeshPrimitive& primitive, const gl
 		const auto& v = positions[from(i)].value;
 		const glm::dvec3 pos(local * glm::dvec4(v[0], v[1], v[2], 1.0));
 		outVertices[i] = Vector3(pos.x, pos.y, pos.z);
+	}
+	// Single-sided surfaces keep theirs: a triangle without width faces away or nowhere and is culled
+	if (primitiveType == Mesh::PRIMITIVE_TRIANGLES && materialIndex >= 0 && model.materials[materialIndex].doubleSided) {
+		remove_slivers(outVertices, static_cast<size_t>(vertexCount), indices);
 	}
 	if (hasNormals) {
 		surface->normals.resize(baseVertex + vertexCount);
