@@ -118,6 +118,8 @@ public:
 		}
 		texture(materialData.emissiveImage);
 		texture(materialData.classImage);
+		texture(materialData.viewsColourImage);
+		texture(materialData.viewsNormalImage);
 
 		plant = plant && materialData.plant != TileMaterialData::PLANT_NONE;
 		const std::string key = material_key(materialData, hasColors, normalMap, forceUnshaded) + (plant ? "|plant" + std::to_string(materialData.plant) : "") +
@@ -152,6 +154,12 @@ public:
 			if (materialData.classImage >= 0 && materialData.classImage < static_cast<int32_t>(m_textures.size()) &&
 					m_textures[materialData.classImage].is_valid()) {
 				material->set_meta("landcover_class_texture", m_textures[materialData.classImage]);
+			}
+			if (materialData.viewsGrid > 0 && texture_at(materialData.viewsColourImage).is_valid() && texture_at(materialData.viewsNormalImage).is_valid()) {
+				material->set_meta("tree_views", materialData.viewsBall);
+				material->set_meta("tree_views_grid", materialData.viewsGrid);
+				material->set_meta("tree_views_colour", texture_at(materialData.viewsColourImage));
+				material->set_meta("tree_views_normal", texture_at(materialData.viewsNormalImage));
 			}
 			if (!materialData.lightGroup.empty()) {
 				material->set_meta("light_group", String::utf8(materialData.lightGroup.c_str()));
@@ -254,6 +262,12 @@ public:
 		append(hasColors);
 		append(forceUnshaded);
 		append(image_identity(m.classImage));
+		append(m.viewsGrid);
+		for (int i = 0; i < 4; i++) {
+			append(m.viewsBall[i]);
+		}
+		append(image_identity(m.viewsColourImage));
+		append(image_identity(m.viewsNormalImage));
 		if (!m.motion.empty()) {
 			for (int i = 0; i < 4; i++) {
 				append(m.motionValues[i]);
@@ -267,6 +281,11 @@ public:
 private:
 	const void* image_identity(int32_t imageIndex) const {
 		return imageIndex >= 0 && imageIndex < static_cast<int32_t>(m_data.imageAssets.size()) ? m_data.imageAssets[imageIndex].get() : nullptr;
+	}
+
+	/// The texture of an image that texture() was called for, or null.
+	Ref<Texture2D> texture_at(int32_t imageIndex) const {
+		return imageIndex >= 0 && imageIndex < static_cast<int32_t>(m_textures.size()) ? Ref<Texture2D>(m_textures[imageIndex]) : Ref<Texture2D>();
 	}
 
 	void texture(int32_t imageIndex) {

@@ -78,6 +78,7 @@ godot --headless --path . --script res://tests/test_tile_buildings.gd  # which b
 godot --headless --path . --script res://tests/test_tileset_changes.gd  # change of address, freed tilesets, rays against every triangle
 godot --headless --path . --script res://tests/test_globe_maths.gd  # latitude, longitude and height, also at the poles
 godot --headless --path . --script res://tests/test_shadow_stand_in.gd  # simple trees cast the shadows of detailed ones
+godot --headless --path . --script res://tests/test_tree_views.gd        # trees seen from many directions: the pictures reach the material
 godot --headless --path . --script res://tests/test_motion.gd            # what moves by itself (flags, rotors) says so, and casts its own shadow
 godot --path . --audio-driver Dummy --resolution 480x480 --script res://tests/test_surface_shader.gd  # (also with "-- 0/1 msaa") the tiles' shader draws like Godot's: run it after a new Godot version
 godot --path . res://scenes/multiview_demo.tscn                     # multi-view demo
@@ -304,6 +305,12 @@ Besides the place, a hit has the `node` and `surface`, and what the tile knows a
 What grows carries more on its materials, for a client that moves it in the wind or changes it with the seasons: the meta
 `plant` (1 wood, 2 leaves; the foot of each plant is in `CUSTOM1`), and `plant_name`, the name of the glTF material in lower case,
 such as `foliage_oak`, for all vegetation, grass and soil.
+
+Material extras `tree_views` say that a far card stands for a thing that was photographed from all sides: `{"grid": 8, "centre": [x, y, z],
+"radius": r, "colour": texture, "normal": texture}`. Both pictures hold `grid` x `grid` views from the upper half of the sky (hemi-octahedral),
+each showing the ball around `centre`; `normal` has the normals in the model's own axes, and the depth in its alpha. They become the metas
+`tree_views` (a `Vector4`: centre and radius), `tree_views_grid`, `tree_views_colour` and `tree_views_normal`; the mesh stays as it is in the
+file, so a client that does nothing with them shows its cards (Iris' `TreeViews` draws one card that turns; `test_project/tests/test_tree_views.gd`).
 
 ### Walls with windows in their picture
 
