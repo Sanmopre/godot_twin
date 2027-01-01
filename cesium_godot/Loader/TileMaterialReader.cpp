@@ -69,6 +69,37 @@ void extract_light_behaviour(const CesiumGltf::Material& material, TileMaterialD
 	}
 }
 
+/// extras.tree_views (see TileMaterialData); left out when any part of it is missing.
+template <typename UseImage>
+void extract_tree_views(const Model& model, const CesiumGltf::Material& material, TileMaterialData& result, const UseImage& useImage) {
+	auto it = material.extras.find("tree_views");
+	if (it == material.extras.end() || !it->second.isObject()) {
+		return;
+	}
+	const auto number = [](const CesiumUtility::JsonValue* value, double otherwise) {
+		return value != nullptr && value->isNumber() ? value->getSafeNumberOrDefault<double>(otherwise) : otherwise;
+	};
+	const CesiumUtility::JsonValue& views = it->second;
+	const CesiumUtility::JsonValue* centre = views.getValuePtrForKey("centre");
+	const int32_t grid = static_cast<int32_t>(number(views.getValuePtrForKey("grid"), 0.0));
+	const double radius = number(views.getValuePtrForKey("radius"), 0.0);
+	if (grid < 2 || grid > 64 || radius <= 0.0 || centre == nullptr || !centre->isArray() || centre->getArray().size() != 3) {
+		return;
+	}
+	const int32_t colour = image_index_for_texture(model, static_cast<int32_t>(number(views.getValuePtrForKey("colour"), -1.0)), nullptr);
+	const int32_t normal = image_index_for_texture(model, static_cast<int32_t>(number(views.getValuePtrForKey("normal"), -1.0)), nullptr);
+	if (colour < 0 || normal < 0) {
+		return;
+	}
+	result.viewsGrid = grid;
+	for (int i = 0; i < 3; i++) {
+		result.viewsBall[i] = static_cast<float>(number(&centre->getArray()[i], 0.0));
+	}
+	result.viewsBall.w = static_cast<float>(radius);
+	result.viewsColourImage = useImage(colour);
+	result.viewsNormalImage = useImage(normal);
+}
+
 } // namespace
 
 TileMaterialData extract_material(const Model& model, const CesiumGltf::Material& material, std::vector<bool>& usedImages) {
@@ -182,6 +213,7 @@ TileMaterialData extract_material(const Model& model, const CesiumGltf::Material
 	if (classIt != material.extras.end() && classIt->second.isNumber()) {
 		result.classImage = useImage(image_index_for_texture(model, classIt->second.getSafeNumberOrDefault<int32_t>(-1), nullptr));
 	}
+	extract_tree_views(model, material, result, useImage);
 	return result;
 }
 

@@ -178,6 +178,14 @@ struct TileMaterialData {
 	/// glTF material extras.landcover_class_texture (a texture index): a per-texel land-cover class map (terrain),
 	/// kept on the Godot material as meta "landcover_class_texture" (an L8 texture: class id = value x 255).
 	int32_t classImage = -1;
+	/// glTF material extras.tree_views: pictures of the same thing from many directions, for whoever draws it as one card that
+	/// turns to the camera: {"grid": views along a side, "centre": [x, y, z], "radius": of the ball that every picture shows,
+	/// "colour": texture index, "normal": texture index}. Kept as metas "tree_views" (Vector4: centre, radius), "tree_views_grid",
+	/// "tree_views_colour" and "tree_views_normal"; 0: there are none. The mesh itself stays what the file has.
+	int32_t viewsGrid = 0;
+	Vector4 viewsBall;
+	int32_t viewsColourImage = -1;
+	int32_t viewsNormalImage = -1;
 };
 
 /// How tile materials are turned into Godot materials (main thread).
